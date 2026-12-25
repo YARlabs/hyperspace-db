@@ -2,6 +2,8 @@
     "compilerOptions": {
         "target": "es2018",
         "module": "commonjs",
+        "rootDir": "./src",
+        "types": ["node"],
         "outDir": "./dist",
         "strict": true,
         "esModuleInterop": true,

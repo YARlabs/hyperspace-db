@@ -11,7 +11,7 @@
   "scripts": {
     "build": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\" && tsc && node -e \"require('fs').cpSync('src/proto','dist/proto',{recursive:true})\"",
     "prepack": "npm run build",
-    "test": "ts-node test_request_options.ts"
+    "test": "tsx test_request_options.ts"
   },
   "keywords": [
     "hyperspace",
@@ -28,7 +28,7 @@
   },
   "devDependencies": {
     "@types/node": "^25.2.0",
-    "ts-node": "^10.9.2",
-    "typescript": "^5.9.3"
+    "tsx": "^4.23.16",
+    "typescript": "^7.1.2"
   }
 }
