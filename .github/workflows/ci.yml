@@ -20,7 +20,7 @@ jobs:
   dependencies:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # Known vulnerabilities; accepted ones are listed with reasons in deny.toml
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
@@ -29,8 +29,8 @@ jobs:
   dashboard:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
       - name: Dashboard
@@ -51,7 +51,7 @@ jobs:
     needs: build-and-test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build the image
         run: docker build -t hyperspace:ci .
       - name: Start it, restart it, and check that the data is there
@@ -60,7 +60,7 @@ jobs:
   build-and-test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # Install Protoc (Required for tonic-build)
       - name: Install Protoc
@@ -71,7 +71,7 @@ jobs:
         run: rustup toolchain install
 
       - name: Cache Cargo Registry
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -80,7 +80,7 @@ jobs:
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
 
       - name: Setup Node.js (Dashboard)
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 22
 
@@ -121,7 +121,7 @@ jobs:
     needs: build-and-test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # Install Protoc (Required for tonic-build)
       - name: Install Protoc
@@ -132,7 +132,7 @@ jobs:
         run: rustup toolchain install
 
       - name: Cache Cargo Registry
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -141,7 +141,7 @@ jobs:
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 22
 
@@ -173,7 +173,7 @@ jobs:
           npm test
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.10"
       - name: Test Python SDK
@@ -191,9 +191,10 @@ jobs:
             --min-recall none_ef100=96,medium_rerank4=97,turbo_rerank4=97,ternary_rerank4=97,extreme_rerank8=95,pq4_rerank8=97
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version: "1.25"
+          cache-dependency-path: sdks/go/go.sum
       - name: Test Go SDK
         run: |
           cd sdks/go
@@ -214,7 +215,7 @@ jobs:
   wasm-tests:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install wasm-pack
         run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
       - name: Build WASM

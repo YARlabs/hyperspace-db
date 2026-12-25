@@ -6,6 +6,9 @@ cd "$(dirname "$0")"
 
 mkdir -p src/proto
 
+# The generators are only needed here: not a dependency of the package
+npm install --no-save grpc-tools@1.13.1 grpc_tools_node_protoc_ts@5.3.3
+
 # Generate
 ./node_modules/.bin/grpc_tools_node_protoc \
     --js_out=import_style=commonjs,binary:src/proto \
