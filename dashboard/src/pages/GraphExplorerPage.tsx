@@ -1,6 +1,8 @@
 import { useState, useEffect, useRef, useMemo } from "react"
 import { useMutation, useQuery } from "@tanstack/react-query"
+import { useSearchParams } from "react-router-dom"
 import { api } from "@/lib/api"
+import { PointLinks } from "@/components/PointLinks"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -49,9 +51,9 @@ interface InductionRule {
 }
 
 export function GraphExplorerPage() {
-    const [collection, setCollection] = useState("")
+    const [searchParams] = useSearchParams()
+    const [collection, setCollection] = useState(searchParams.get("collection") ?? "")
     const [nodeId, setNodeId] = useState("1")
-    const [layer, setLayer] = useState("0")
     const [limit, setLimit] = useState("100")
     const [vizMode, setVizMode] = useState<"poincare" | "euclidean">("poincare")
     const [showMomentum, setShowMomentum] = useState(true)
@@ -69,7 +71,6 @@ export function GraphExplorerPage() {
     const [hoveredNode, setHoveredNode] = useState<GraphNode | null>(null)
     const [selectedNode, setSelectedNode] = useState<GraphNode | null>(null)
     const [analysis, setAnalysis] = useState<GeometryAnalysis | null>(null)
-    const [trustScore, setTrustScore] = useState<number | null>(null)
 
     const nodePositions = useRef<NodePosition[]>([])
     const momentumPath = useRef<{ lx: number; ly: number }[]>([])
@@ -91,15 +92,6 @@ export function GraphExplorerPage() {
                 },
             });
         },
-        onSuccess: (res: any) => {
-            const nodes = (Array.isArray(res.data) ? res.data : (res.data?.nodes || [])) as GraphNode[]
-            if (nodes.length > 0) {
-                // Calculate pseudo-Lyapunov stability based on average connectivity
-                const avgDegree = nodes.reduce((acc: number, n: GraphNode) => acc + (n.neighbors?.length || 0), 0) / nodes.length;
-                const stability = Math.min(0.2, 1.0 / (avgDegree + 1));
-                setTrustScore(stability);
-            }
-        }
     })
 
     const analyze = useMutation({
@@ -176,23 +168,15 @@ export function GraphExplorerPage() {
         const count = nodesData.length
         if (count === 0) return []
 
+        // The first two coordinates, stretched so that the outermost point is near the edge.
+        const reach = Math.max(...nodesData.map((n) => Math.hypot(n.vector?.[0] ?? 0, n.vector?.[1] ?? 0))) || 1
         return nodesData.map((node: GraphNode, i: number) => {
             let lx, ly;
             const angle = (Math.PI * 2 * i) / count
 
-            // Use actual vector data for projection if available (PCA-like 2D projection)
             if (node.vector && node.vector.length >= 2) {
-                if (vizMode === "poincare") {
-                    // Hyperbolic projection (simplified: use first 2 dims as polar)
-                    const mag = Math.tanh(Math.sqrt(node.vector[0]**2 + node.vector[1]**2) / 10)
-                    const ang = Math.atan2(node.vector[1], node.vector[0])
-                    lx = Math.cos(ang) * mag
-                    ly = Math.sin(ang) * mag
-                } else {
-                    // Euclidean projection
-                    lx = node.vector[0] / 10
-                    ly = node.vector[1] / 10
-                }
+                lx = (node.vector[0] / reach) * 0.95
+                ly = (node.vector[1] / reach) * 0.95
             } else {
                 // Fallback to circular layout
                 if (vizMode === "poincare") {
@@ -380,7 +364,7 @@ export function GraphExplorerPage() {
         ctx.fillStyle = "#10b981"
         ctx.fill()
 
-    }, [nodesWithPositions, vizMode, hoveredNode, selectedNode])
+    }, [nodesWithPositions, vizMode, hoveredNode, selectedNode, showMomentum, showSubsumption])
 
     const getHitAt = (clientX: number, clientY: number) => {
         const canvas = canvasRef.current
@@ -411,7 +395,7 @@ export function GraphExplorerPage() {
             <div className="flex justify-between items-center">
                 <div>
                     <h1 className="text-3xl font-bold tracking-tight text-white mb-2">Graph Explorer</h1>
-                    <p className="text-muted-foreground">Spatial manifold traversal and geometric analysis.</p>
+                    <p className="text-muted-foreground">Neighbors of a point, placed by the first two coordinates of their vectors.</p>
                 </div>
                 <div className="flex items-center gap-3">
                     <Button
@@ -434,8 +418,8 @@ export function GraphExplorerPage() {
                 </div>
             </div>
 
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 flex-1 min-h-0">
-                <Card className="lg:col-span-3 bg-zinc-950/50 border-white/5 backdrop-blur-sm shadow-2xl h-fit">
+            <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 flex-1 min-h-0">
+                <Card className="xl:col-span-3 bg-zinc-950/50 border-white/5 backdrop-blur-sm shadow-2xl h-fit">
                     <CardHeader className="bg-white/5 border-b border-white/5 py-4">
                         <CardTitle className="text-white text-sm uppercase tracking-widest opacity-70 flex items-center gap-2">
                             <Activity className="w-4 h-4" /> Navigator
@@ -467,15 +451,9 @@ export function GraphExplorerPage() {
                                 <Label className="text-zinc-500 text-[10px] font-bold uppercase">Root Node ID</Label>
                                 <Input className="bg-zinc-900 border-white/10 text-white font-mono rounded-xl text-center" value={nodeId} onChange={(e) => setNodeId(e.target.value)} />
                             </div>
-                            <div className="grid grid-cols-2 gap-4">
-                                <div className="space-y-2">
-                                    <Label className="text-zinc-500 text-[10px] font-bold uppercase">Layer</Label>
-                                    <Input className="bg-zinc-900 border-white/10 text-white rounded-xl text-center" value={layer} onChange={(e) => setLayer(e.target.value)} />
-                                </div>
-                                <div className="space-y-2">
-                                    <Label className="text-zinc-500 text-[10px] font-bold uppercase">Limit</Label>
-                                    <Input className="bg-zinc-900 border-white/10 text-white rounded-xl text-center" value={limit} onChange={(e) => setLimit(e.target.value)} />
-                                </div>
+                            <div className="space-y-2">
+                                <Label className="text-zinc-500 text-[10px] font-bold uppercase">Limit</Label>
+                                <Input className="bg-zinc-900 border-white/10 text-white rounded-xl text-center" value={limit} onChange={(e) => setLimit(e.target.value)} />
                             </div>
                             <div className="flex items-center justify-between p-3 bg-white/5 rounded-xl border border-white/5">
                                 <Label className="text-xs text-zinc-300">Momentum Path</Label>
@@ -487,22 +465,17 @@ export function GraphExplorerPage() {
                             </div>
                             <Button className="w-full bg-primary hover:bg-primary/90 rounded-xl" onClick={() => runNeighbors()} disabled={!collection || explore.isPending}>
                                 {explore.isPending ? <RefreshCw className="mr-2 h-4 w-4 animate-spin" /> : <Search className="w-4 h-4 mr-2" />}
-                                Sync Manifold
+                                Load Graph
                             </Button>
                         </div>
                     </CardContent>
                 </Card>
 
-                <Card className="lg:col-span-6 bg-zinc-950 border-white/5 shadow-2xl overflow-hidden relative min-h-[500px]">
+                <Card className="xl:col-span-6 bg-zinc-950 border-white/5 shadow-2xl overflow-hidden relative min-h-[500px]">
                     <div className="absolute top-4 left-4 z-10 flex gap-2">
                         <Badge className="bg-primary/20 text-primary border-primary/30 backdrop-blur-md">
                             {vizMode.toUpperCase()} SPACE
                         </Badge>
-                        {trustScore !== null && (
-                            <Badge className="bg-emerald-500/20 text-emerald-400 border-emerald-500/30 backdrop-blur-md">
-                                TRUST: {(100 - trustScore * 100).toFixed(1)}%
-                            </Badge>
-                        )}
                     </div>
                     <div className="absolute inset-0">
                         <canvas
@@ -517,25 +490,9 @@ export function GraphExplorerPage() {
                             <RefreshCw className="w-10 h-10 animate-spin text-primary" />
                         </div>
                     )}
-                    {trustScore !== null && (
-                        <div className="absolute bottom-6 right-6 p-4 bg-zinc-900/80 backdrop-blur-xl rounded-2xl border border-white/5 shadow-2xl w-48 animate-in slide-in-from-bottom-4">
-                            <p className="text-[10px] font-bold text-zinc-500 uppercase mb-3 flex items-center gap-2">
-                                <Activity className="w-3 h-3 text-primary" /> Stability Radar
-                            </p>
-                            <div className="h-2 w-full bg-white/5 rounded-full overflow-hidden mb-2">
-                                <div className="h-full bg-primary" style={{ width: `${(1.0 - trustScore) * 100}%` }} />
-                            </div>
-                            <div className="flex justify-between text-[9px] font-mono text-zinc-400">
-                                <span>LYAPUNOV</span>
-                                <span className={trustScore < 0.1 ? "text-emerald-400" : "text-amber-400"}>
-                                    -{trustScore.toFixed(4)} λ
-                                </span>
-                            </div>
-                        </div>
-                    )}
                 </Card>
 
-                <div className="lg:col-span-3 flex flex-col gap-6 overflow-y-auto">
+                <div className="xl:col-span-3 flex flex-col gap-6 overflow-y-auto">
                     <Card className="bg-zinc-950/50 border-white/5 backdrop-blur-sm shadow-2xl overflow-hidden flex-none">
                         <CardHeader className="bg-white/5 border-b border-white/5 py-3">
                             <CardTitle className="text-white text-sm uppercase tracking-widest opacity-70 flex items-center gap-2">
@@ -552,6 +509,7 @@ export function GraphExplorerPage() {
                                     <Button className="w-full bg-white text-black hover:bg-zinc-200 rounded-xl" onClick={() => runNeighbors(selectedNode.id)}>
                                         <ArrowRight className="w-4 h-4 mr-2" /> Pivot Center
                                     </Button>
+                                    <PointLinks key={`${collection}-${selectedNode.id}`} collection={collection} id={selectedNode.id} onChange={() => runNeighbors()} />
                                     <div className="space-y-2">
                                         <Label className="text-[10px] font-bold uppercase text-zinc-500">Metadata Preview</Label>
                                         <div className="bg-black/60 border border-white/5 rounded-xl p-3 text-xs text-zinc-300 max-h-48 overflow-y-auto font-mono scrollbar-hide">

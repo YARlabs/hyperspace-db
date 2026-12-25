@@ -1,26 +1,17 @@
 {
-  "name": "hyperspace-migration-worker",
-  "version": "1.0.0",
-  "description": "ETL pipeline for migrating vector data from external DBs to HyperspaceDB",
-  "main": "dist/index.js",
+  "name": "hyperspace-import",
+  "version": "4.3.0",
+  "private": true,
+  "type": "module",
+  "description": "Copies collections from other vector databases into HyperspaceDB",
+  "bin": { "hyperspace-import": "src/cli.ts" },
+  "engines": { "node": ">=22.18" },
   "scripts": {
-    "build": "tsc",
-    "start": "ts-node src/server.ts",
-    "example": "ts-node src/example.ts"
-  },
-  "dependencies": {
-    "hyperspace-sdk-ts": "latest",
-    "express": "^4.18.0",
-    "cors": "^2.8.5",
-    "@qdrant/js-client-rest": "^1.8.0",
-    "@pinecone-database/pinecone": "^2.1.0",
-    "chromadb": "^1.8.0",
-    "axios": "^1.6.0",
-    "p-retry": "^4.6.0"
+    "check": "tsc",
+    "test": "node --test 'test/*.test.ts'"
   },
   "devDependencies": {
-    "typescript": "^5.0.0",
-    "ts-node": "^10.9.0",
-    "@types/node": "^20.0.0"
+    "@types/node": "^22.18.0",
+    "typescript": "^5.9.0"
   }
 }

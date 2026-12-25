@@ -4,6 +4,11 @@
 
 pub mod hyperspace {
     tonic::include_proto!("hyperspace");
+
+    /// Server-to-server replication.
+    pub mod replication {
+        tonic::include_proto!("hyperspace.replication");
+    }
 }
 
 /// Wire-format helper: requests may carry the vector as compact `repeated float`

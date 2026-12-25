@@ -1,3 +1,11 @@
+## 4.3.0
+
+- `search`: new `graphDepth` and `graphLimit` also return the points that your edges connect to the hits.
+- `close()` gives calls in progress five seconds and then cancels them; open event streams no longer
+  keep it waiting.
+- `Bm25Options`, `CollectionSchema`, `MrlLayer` and `VectorComponent` are exported.
+- Protobuf stubs match HyperspaceDB 4.3.
+
 ## 4.2.5
 
 - `compactVectors` client option: send vectors as `repeated float` (`vector_f32`), half the

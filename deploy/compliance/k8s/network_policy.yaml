@@ -1,5 +1,5 @@
 # Kubernetes Network Policy Template for HyperspaceDB
-# Restricts inbound TCP traffic to database ports (gRPC 50051, HTTP 8080)
+# Restricts inbound TCP traffic to database ports (gRPC 50051, HTTP 50050)
 # to only authorized client pods (e.g., API Gateway / Kong).
 
 apiVersion: networking.k8s.io/v1
@@ -30,4 +30,4 @@ spec:
     - protocol: TCP
       port: 50051 # gRPC Data Plane
     - protocol: TCP
-      port: 50050 # HTTP Management API (Adjust if 8080 or other port is used)
+      port: 50050 # HTTP API and dashboard

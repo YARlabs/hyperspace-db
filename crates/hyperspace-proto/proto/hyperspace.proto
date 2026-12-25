@@ -1,6 +1,6 @@
 syntax = "proto3";
 package hyperspace;
-option go_package = "github.com/yarlabs/hyperspace-sdk-go/proto";
+option go_package = "github.com/YARlabs/hyperspace-db/sdks/go/v4/proto";
 
 service Database {
   // Collection Management
@@ -298,6 +298,9 @@ message SearchTextRequest {
   map<string, float> component_weights = 9;
   // Per-request HNSW beam width (see SearchRequest.ef_search).
   optional uint32 ef_search = 10;
+  // Connected points, see SearchRequest.graph_depth.
+  optional uint32 graph_depth = 11;
+  optional uint32 graph_limit = 12;
 }
 
 message Bm25Options {
@@ -386,6 +389,11 @@ message SearchRequest {
   // Per-request HNSW beam width. Unset or 0 = the collection's configured ef_search.
   // Clamped server-side to HS_MAX_EF_SEARCH (default 4096).
   optional uint32 ef_search = 15;
+  // Also return the points that the user's edges connect to the hits within this many steps
+  // (at most 5). They follow the top_k hits, nearest first, and pass the same filters.
+  optional uint32 graph_depth = 16;
+  // At most this many connected points (default 50, at most 1000).
+  optional uint32 graph_limit = 17;
 }
 
 message Filter {

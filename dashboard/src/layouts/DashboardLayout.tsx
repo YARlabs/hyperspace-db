@@ -1,19 +1,34 @@
-import { Outlet, NavLink } from "react-router-dom"
-import { LayoutDashboard, Database, Search, Settings, Network, ArrowUpRight, Waves, Activity, Bot, Blocks } from "lucide-react"
+import { Outlet, NavLink, useLocation } from "react-router-dom"
+import { useState } from "react"
+import { LayoutDashboard, Database, Search, Settings, Network, ArrowUpDown, Waves, Activity, Bot, Blocks, LogOut, Menu, Server } from "lucide-react"
 import { cn } from "@/lib/utils"
 import { useQuery } from "@tanstack/react-query"
 import { fetchStatus, api } from "@/lib/api"
+import { useAuth } from "@/hooks/use-auth"
+import { Button } from "@/components/ui/button"
 
 export function DashboardLayout() {
     const { data: status } = useQuery({
         queryKey: ['status'],
         queryFn: fetchStatus
     })
+    const { apiKey, setApiKey } = useAuth()
+    const { pathname } = useLocation()
+    /** Page the menu was opened on: going to another one closes it. */
+    const [menuPage, setMenuPage] = useState<string | null>(null)
+    const menuOpen = menuPage === pathname
+    const setMenuOpen = (open: boolean) => setMenuPage(open ? pathname : null)
 
     return (
         <div className="flex h-screen w-full bg-background text-foreground overflow-hidden">
             {/* Sidebar */}
-            <aside className="w-64 border-r bg-card flex flex-col hidden md:flex">
+            {menuOpen && (
+                <div className="fixed inset-0 z-30 bg-black/60 md:hidden" onClick={() => setMenuOpen(false)} />
+            )}
+            <aside className={cn(
+                "w-64 shrink-0 border-r bg-card flex-col md:static md:flex",
+                menuOpen ? "fixed inset-y-0 left-0 z-40 flex" : "hidden"
+            )}>
                 <div className="p-6">
                     <div className="flex items-center gap-3">
                         <div className="h-8 w-8 flex items-center justify-center font-bold text-primary text-lg">
@@ -23,14 +38,14 @@ export function DashboardLayout() {
                     </div>
                 </div>
 
-                <nav className="space-y-1 px-4 flex-1">
+                <nav className="space-y-1 px-4 flex-1 overflow-y-auto">
                     <NavItem to="/" icon={LayoutDashboard} label="Overview" />
                     <NavItem to="/collections" icon={Database} label="Collections" />
-                    <NavItem to="/nodes" icon={Network} label="Cluster Nodes" />
+                    <NavItem to="/nodes" icon={Server} label="Cluster Nodes" />
                     <NavItem to="/explorer" icon={Search} label="Data Explorer" />
                     <NavItem to="/graph" icon={Network} label="Graph Explorer" />
-                    <NavItem to="/plugins" icon={Blocks} label="PDK Plugins" badge="v4.2" />
-                    <NavItem to="/migration" icon={ArrowUpRight} label="Migration" />
+                    <NavItem to="/plugins" icon={Blocks} label="PDK Plugins" />
+                    <NavItem to="/import-export" icon={ArrowUpDown} label="Import & Export" />
                     <NavItem to="/trajectory" icon={Waves} label="Trajectories" />
                     <NavItem to="/agent-skills" icon={Bot} label="Agent Skills" />
                     <NavItem to="/settings" icon={Settings} label="Settings" />
@@ -40,13 +55,26 @@ export function DashboardLayout() {
                     <HealthIndicator />
                     <div className="text-xs text-muted-foreground mt-4">
                         <p>v{status?.version}</p>
-                        <p className="opacity-50">Local Control Plane</p>
+                        {status?.user && (
+                            <p className="truncate" title={status.user.id}>{status.user.id} · {status.user.role}</p>
+                        )}
                     </div>
+                    {apiKey && (
+                        <Button variant="ghost" size="sm" className="mt-2 w-full justify-start px-2 text-muted-foreground" onClick={() => setApiKey(null)}>
+                            <LogOut className="mr-2 h-4 w-4" /> Sign out
+                        </Button>
+                    )}
                 </div>
             </aside>
 
             {/* Main Content */}
-            <main className="flex-1 overflow-auto bg-background/50">
+            <main className="flex-1 min-w-0 overflow-auto bg-background/50">
+                <div className="flex items-center gap-2 border-b bg-card p-3 md:hidden">
+                    <Button variant="ghost" size="icon" aria-label="Open menu" onClick={() => setMenuOpen(true)}>
+                        <Menu className="h-5 w-5" />
+                    </Button>
+                    <span className="font-bold">HyperspaceDB</span>
+                </div>
                 <div className="w-full p-6 md:p-8">
                     <Outlet />
                 </div>

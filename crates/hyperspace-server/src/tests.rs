@@ -96,8 +96,10 @@ async fn test_rebuild_and_queue() {
     // Verify optimized file exists (either in collection root or shard directories)
     let folder_name = format!("default_admin_{col_name}");
     let col_path = tmp_dir.join(folder_name);
-    let index_exists = col_path.join("index.snap").exists()
-        || col_path.join("shard_0").join("index.snap").exists();
+    let index_exists = [col_path.clone(), col_path.join("shard_0")]
+        .iter()
+        .flat_map(|d| std::fs::read_dir(d).unwrap().flatten())
+        .any(|e| e.file_name() == "index.snap" || e.path().join("index.snap").exists());
     assert!(index_exists);
 
     println!("Rebuild successful. Cleaning up.");
@@ -731,7 +733,7 @@ async fn test_large_uint32_vector_ids_no_oom() {
 
     // Verify deletion works cleanly
     for &id in &test_ids {
-        col.delete(id).expect("Delete must succeed");
+        col.delete(id).await.expect("Delete must succeed");
     }
 
     // Cleanup
@@ -891,6 +893,7 @@ async fn test_superkmeans_semantic_compactor_and_meta_router() {
     let comp_start = std::time::Instant::now();
     let comp_res = col
         .compact_semantic_chunks(3)
+        .await
         .expect("Semantic compaction must succeed");
     let comp_elapsed = comp_start.elapsed();
     println!(
@@ -1029,6 +1032,7 @@ async fn test_billion_scale_64bit_id_addressing_and_routing() {
 
     // 4. Test delete_u64
     col.delete_u64(id_12b)
+        .await
         .expect("Delete 12.3B point must succeed");
     let after_delete = col.get_points_u64(&[id_12b]);
     assert!(
@@ -1196,7 +1200,7 @@ async fn test_v4_2_0_plugins_and_multi_metric_engine() {
 [plugin]
 name = "airgap_demo"
 version = "0.1.0"
-abi_version = 40200
+abi_version = 40300
 author = "Hyperspace Authors"
 description = "Hermetic air-gap test plugin"
 category = "utility"
@@ -1296,7 +1300,7 @@ async fn test_issue_20_update_payload_persistence_across_restarts() {
 
         // 3. Wait for async indexing to finish and trigger snapshot
         tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
-        col.create_snapshot().expect("Snapshot must succeed");
+        col.create_snapshot().await.expect("Snapshot must succeed");
 
         // 4. Update payload AFTER snapshot (only in WAL now)
         let mut patch2 = HashMap::new();
@@ -1490,12 +1494,12 @@ fn grpc_search_request_ef_search_reaches_search_params() {
         ef_search: ef,
         ..Default::default()
     };
-    let (_, _, _, _, p) = super::build_filters(req(Some(300)));
+    let (_, _, _, _, p) = crate::grpc::build_filters(req(Some(300)));
     assert_eq!(p.ef_search, 300);
     // Unset: 0 lets the collection apply its configured ef_search (ConfigUpdate works).
-    let (_, _, _, _, p) = super::build_filters(req(None));
+    let (_, _, _, _, p) = crate::grpc::build_filters(req(None));
     assert_eq!(p.ef_search, 0);
-    let (_, _, _, _, p) = super::build_filters(req(Some(u32::MAX)));
+    let (_, _, _, _, p) = crate::grpc::build_filters(req(Some(u32::MAX)));
     assert_eq!(p.ef_search, hyperspace_core::max_request_ef_search());
 }
 
@@ -1708,7 +1712,7 @@ async fn rebuild_keeps_user_ids_vectors_and_payloads_aligned() {
     // Holes early in every shard shift all later internal ids on rebuild.
     let deleted: Vec<u32> = (0..n).filter(|i| i % 5 == 1).collect();
     for &i in &deleted {
-        col.delete(user_id(i)).unwrap();
+        col.delete(user_id(i)).await.unwrap();
     }
     manager
         .rebuild_collection("default_admin", "rebuild_ids")
@@ -1804,16 +1808,16 @@ async fn rebuild_keeps_user_ids_vectors_and_payloads_aligned() {
 #[test]
 fn create_collection_hints_read_grpc_metadata() {
     let mut md = tonic::metadata::MetadataMap::new();
-    assert_eq!(super::create_collection_hints(&md), (None, None));
+    assert_eq!(crate::grpc::create_collection_hints(&md), (None, None));
     md.insert("x-quantization-level", "pq4".parse().unwrap());
     md.insert("x-expected-vectors", " 5000000 ".parse().unwrap());
     assert_eq!(
-        super::create_collection_hints(&md),
+        crate::grpc::create_collection_hints(&md),
         (Some("pq4".to_string()), Some(5_000_000))
     );
     md.insert("x-expected-vectors", "lots".parse().unwrap());
     assert_eq!(
-        super::create_collection_hints(&md).1,
+        crate::grpc::create_collection_hints(&md).1,
         None,
         "garbage is ignored"
     );
@@ -2388,5 +2392,93 @@ async fn scroll_returns_exact_vectors_for_extreme_quantization() {
             .fold(0.0, f64::max);
         assert!(err < 1e-5, "scroll vector of {uid} is not exact: err {err}");
     }
+
+    // Pages of a filtered read cover every match once.
+    let batch: Vec<(Vec<f64>, u32, HashMap<String, String>)> = (0..50)
+        .map(|i| {
+            let tag = if i % 2 == 0 { "even" } else { "odd" };
+            (
+                point(i),
+                5000 + i,
+                HashMap::from([("tag".into(), tag.into())]),
+            )
+        })
+        .collect();
+    col.insert_batch(batch, 2, Durability::Default)
+        .await
+        .unwrap();
+    let even = [hyperspace_core::FilterExpr::Match {
+        key: "tag".into(),
+        value: "even".into(),
+    }];
+    let mut ids: Vec<u32> = (0..4)
+        .flat_map(|page| col.scroll(8, page * 8, &even))
+        .map(|(id, _, _)| id)
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(ids, (0..25).map(|i| 5000 + 2 * i).collect::<Vec<u32>>());
     let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+/// Collections made without a key stay in view after a key is set.
+#[tokio::test(flavor = "multi_thread")]
+async fn collections_of_anonymous_go_to_the_administrator() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || {
+        let (tx, _) = broadcast::channel(100);
+        let (etx, _) = broadcast::channel(100);
+        CollectionManager::new(dir.path().to_path_buf(), tx, etx)
+    };
+    let schema = || hyperspace_proto::hyperspace::CollectionSchema {
+        components: vec![hyperspace_proto::hyperspace::VectorComponent {
+            name: "default".to_string(),
+            metric: "l2".to_string(),
+            full_dimension: 2,
+            weight: 1.0,
+        }],
+        cascade_pipeline: vec![],
+        encrypted: Some(false),
+    };
+    let before = open();
+    for (user, name, points) in [
+        ("anonymous", "docs", 1),
+        ("anonymous", "default", 2),
+        ("default_admin", "default", 0),
+        ("anonymous", "both", 3),
+        ("default_admin", "both", 4),
+    ] {
+        before
+            .create_collection(user, name, schema())
+            .await
+            .unwrap();
+        let col = before.get(user, name).await.unwrap();
+        for id in 0..points {
+            col.insert(
+                &[0.5, f64::from(id)],
+                id,
+                std::collections::HashMap::new(),
+                0,
+                hyperspace_core::Durability::Strict,
+            )
+            .await
+            .unwrap();
+        }
+        before.freeze_collection(user, name).await.unwrap();
+    }
+    drop(before);
+
+    let after = open();
+    after.adopt_anonymous().await;
+    after.load_existing().await.unwrap();
+    assert_eq!(after.list("default_admin"), ["both", "default", "docs"]);
+    assert_eq!(after.list("anonymous"), ["both"]);
+    for (user, name, points) in [
+        ("default_admin", "docs", 1),
+        ("default_admin", "default", 2),
+        ("default_admin", "both", 4),
+        ("anonymous", "both", 3),
+    ] {
+        let col = after.get(user, name).await.unwrap();
+        assert_eq!(col.count(), points, "{user} {name}");
+    }
 }

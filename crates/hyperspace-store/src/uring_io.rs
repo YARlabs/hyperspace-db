@@ -11,6 +11,7 @@
 //!
 //! Runtime opt-out: `HS_IO_URING=0`.
 
+use crate::pos_io::read_exact_at;
 use std::fs::File;
 use std::io;
 
@@ -91,39 +92,16 @@ pub unsafe fn read_raw_batch_at(file: &File, reqs: &[RawRead]) -> io::Result<()>
     if reqs.len() >= 2 && linux::enabled() {
         return linux::submit_reads(file, reqs);
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::FileExt;
-        for r in reqs {
-            let buf = std::slice::from_raw_parts_mut(r.ptr, r.len);
-            file.read_exact_at(buf, r.offset)?;
-        }
-        Ok(())
+    for r in reqs {
+        let buf = std::slice::from_raw_parts_mut(r.ptr, r.len);
+        read_exact_at(file, buf, r.offset)?;
     }
-    #[cfg(not(unix))]
-    {
-        let _ = (file, reqs);
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "positional reads unsupported on this platform",
-        ))
-    }
+    Ok(())
 }
 
 fn read_batch_fallback(file: &File, reqs: &mut [ReadRequest]) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::FileExt;
-        for r in reqs.iter_mut() {
-            r.ok = file.read_exact_at(&mut r.buf, r.offset).is_ok();
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = file;
-        for r in reqs.iter_mut() {
-            r.ok = false;
-        }
+    for r in reqs.iter_mut() {
+        r.ok = read_exact_at(file, &mut r.buf, r.offset).is_ok();
     }
 }
 

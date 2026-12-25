@@ -5,7 +5,7 @@ import (
 	"math"
 	"testing"
 
-	pb "github.com/yarlabs/hyperspace-sdk-go/proto"
+	pb "github.com/YARlabs/hyperspace-db/sdks/go/v4/proto"
 )
 
 func TestMobiusAddIdentity(t *testing.T) {

@@ -25,7 +25,9 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use hyperspace_core::{FilterExpr, GlobalConfig, Metric, QuantizationMode};
+use crate::chunks::{Chunk, ChunkSet};
+use crate::exact_store::ExactVectorStore;
+use hyperspace_core::{FilterExpr, GlobalConfig, Metric, QuantizationMode, SearchParams};
 use hyperspace_index::HnswIndex;
 use hyperspace_store::VectorStore;
 use parking_lot::Mutex;
@@ -209,12 +211,53 @@ pub struct ChunkHit {
 
 struct LoadedChunk<M: Metric> {
     index: HnswIndex<M>,
-    /// `None` for legacy chunks written before manifests existed (IDs not resolvable).
-    ids: Option<Vec<u32>>,
+    /// `ids[local_id] = user_id`, `u32::MAX` for slots without a point.
+    ids: Vec<u32>,
+    /// Reverse of `ids`, built on the first lookup by user id.
+    local_of: OnceLock<HashMap<u32, u32>>,
+    /// Exact vectors (chunks of quantized and MRL collections written since 4.3.0).
+    exact: Option<ExactVectorStore>,
+}
+
+impl<M: Metric> LoadedChunk<M> {
+    fn local(&self, user_id: u32) -> Option<u32> {
+        self.local_of
+            .get_or_init(|| {
+                self.ids
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, &u)| u != u32::MAX)
+                    .map(|(l, &u)| (u, l as u32))
+                    .collect()
+            })
+            .get(&user_id)
+            .copied()
+    }
+
+    fn vector(&self, local: u32) -> Vec<f64> {
+        self.exact.as_ref().and_then(|e| e.get(local)).map_or_else(
+            || self.index.get_vector_original(local).coords,
+            |v| v.into_iter().map(f64::from).collect(),
+        )
+    }
+}
+
+/// Type-erased view of a cached chunk, for callers that do not know its metric.
+trait Tombstone: Send + Sync {
+    fn tombstone(&self, user_id: u32);
+}
+
+impl<M: Metric> Tombstone for LoadedChunk<M> {
+    fn tombstone(&self, user_id: u32) {
+        if let Some(local) = self.local(user_id) {
+            self.index.delete(local);
+        }
+    }
 }
 
 struct CacheEntry {
     chunk: Arc<dyn Any + Send + Sync>,
+    tombstones: Arc<dyn Tombstone>,
     last_used: u64,
 }
 
@@ -249,13 +292,28 @@ pub fn invalidate_chunk_cache(prefix: &Path) {
         .retain(|(path, _), _| !path.starts_with(prefix));
 }
 
+/// Deletes `user_id` from the chunk in `dir` if that chunk is loaded. Chunks loaded later
+/// start from the live set, so nothing else needs to know.
+pub fn tombstone(dir: &Path, user_id: u32) {
+    let hit = chunk_cache()
+        .lock()
+        .entries
+        .iter()
+        .find(|((path, _), _)| path == dir)
+        .map(|(_, e)| Arc::clone(&e.tombstones));
+    if let Some(chunk) = hit {
+        chunk.tombstone(user_id);
+    }
+}
+
 fn load_chunk<M: Metric>(
-    chunk_dir: &Path,
+    chunk: &Chunk,
+    dir: &Path,
     mode: QuantizationMode,
     config: &Arc<GlobalConfig>,
-    dimension: usize,
+    full_dimension: usize,
 ) -> Result<Arc<LoadedChunk<M>>, String> {
-    let key = (chunk_dir.to_path_buf(), TypeId::of::<M>());
+    let key = (chunk.path.clone(), TypeId::of::<M>());
     {
         let mut cache = chunk_cache().lock();
         cache.tick += 1;
@@ -268,47 +326,39 @@ fn load_chunk<M: Metric>(
         }
     }
 
-    let snap_path = chunk_dir.join("index.snap");
-    if !snap_path.exists() {
-        return Err(format!("Chunk snapshot not found: {}", snap_path.display()));
-    }
-
-    let (element_size, storage_f32, ids) = if let Ok(manifest) = ChunkManifest::read(chunk_dir) {
-        if manifest.dimension as usize != dimension {
-            return Err(format!(
-                "Chunk {} dimension mismatch: manifest {} vs query {dimension}",
-                chunk_dir.display(),
-                manifest.dimension
-            ));
-        }
-        (
-            manifest.element_size as usize,
-            manifest.storage_f32,
-            Some(manifest.ids),
-        )
-    } else {
-        eprintln!(
-            "⚠️ ChunkSearcher: {} has no {CHUNK_MANIFEST_FILE}; legacy chunk results cannot be mapped to user IDs and are skipped.",
-            chunk_dir.display()
-        );
-        let storage_f32 = storage_f32_enabled(mode);
-        (
-            storage_element_size::<M>(mode, dimension, storage_f32),
-            storage_f32,
-            None,
-        )
-    };
-
-    let store = Arc::new(VectorStore::new(chunk_dir, element_size));
+    let manifest = ChunkManifest::read(dir)
+        .map_err(|e| format!("Chunk {}: cannot read manifest: {e}", dir.display()))?;
+    let snap_path = dir.join("index.snap");
+    let store = Arc::new(VectorStore::new(dir, manifest.element_size as usize));
     let index = HnswIndex::<M>::load_snapshot_with_storage_precision(
         &snap_path,
         store,
         mode,
         Arc::clone(config),
-        storage_f32,
-        dimension,
-    )?;
-    let loaded = Arc::new(LoadedChunk { index, ids });
+        manifest.storage_f32,
+        manifest.dimension as usize,
+    )
+    .map_err(|e| format!("Chunk {}: {e}", dir.display()))?;
+    let nodes = index.count_nodes();
+    {
+        let live = chunk.live.read();
+        for local in 0..nodes as u32 {
+            let user = manifest.ids.get(local as usize).copied();
+            if !user.is_some_and(|u| live.contains(u)) && !index.is_deleted(local) {
+                index.delete(local);
+            }
+        }
+    }
+    let exact = dir
+        .join(ExactVectorStore::DIR)
+        .is_dir()
+        .then(|| ExactVectorStore::open_with_hint(dir, full_dimension, nodes));
+    let loaded = Arc::new(LoadedChunk {
+        index,
+        ids: manifest.ids,
+        local_of: OnceLock::new(),
+        exact,
+    });
 
     let mut cache = chunk_cache().lock();
     cache.tick += 1;
@@ -329,143 +379,156 @@ fn load_chunk<M: Metric>(
         key,
         CacheEntry {
             chunk: Arc::clone(&loaded) as Arc<dyn Any + Send + Sync>,
+            tombstones: Arc::clone(&loaded) as Arc<dyn Tombstone>,
             last_used: tick,
         },
     );
     Ok(loaded)
 }
 
-/// Exports every live point of a chunk as `(user_id, vector, metadata)`.
-///
-/// Returns `Ok(None)` for legacy chunks without a manifest (IDs not resolvable):
-/// callers must keep such chunks instead of rewriting them.
-#[allow(clippy::type_complexity)]
-pub fn export_chunk_points<M: Metric>(
-    chunk_dir: &Path,
-    mode: QuantizationMode,
-    config: &Arc<GlobalConfig>,
-    dimension: usize,
-) -> Result<Option<Vec<(u32, Vec<f64>, HashMap<String, String>)>>, String> {
-    let chunk = load_chunk::<M>(chunk_dir, mode, config, dimension)?;
-    let Some(ids) = chunk.ids.as_ref() else {
-        return Ok(None);
-    };
-    Ok(Some(
-        chunk
+/// How the chunks of a shard are read.
+pub struct ChunkReader<'a> {
+    pub mode: QuantizationMode,
+    pub config: &'a Arc<GlobalConfig>,
+    /// Full vector dimension of the collection.
+    pub dimension: usize,
+}
+
+impl ChunkReader<'_> {
+    /// Every current point of a chunk as `(user_id, vector, metadata)`.
+    #[allow(clippy::type_complexity)]
+    pub fn points<M: Metric>(
+        &self,
+        chunk: &Chunk,
+        dir: &Path,
+        mut keep: impl FnMut(u32) -> bool,
+    ) -> Result<Vec<(u32, Vec<f64>, HashMap<String, String>)>, String> {
+        let loaded = load_chunk::<M>(chunk, dir, self.mode, self.config, self.dimension)?;
+        let live = chunk.live.read().clone();
+        Ok(loaded
+            .ids
+            .iter()
+            .enumerate()
+            .filter(|(_, &user)| user != u32::MAX && live.contains(user) && keep(user))
+            .map(|(local, &user)| {
+                let local = local as u32;
+                (
+                    user,
+                    loaded.vector(local),
+                    loaded.index.metadata_by_id(local),
+                )
+            })
+            .collect())
+    }
+
+    /// Vector and metadata of one point.
+    pub fn point<M: Metric>(
+        &self,
+        chunk: &Chunk,
+        dir: &Path,
+        user_id: u32,
+    ) -> Result<Option<(Vec<f64>, HashMap<String, String>)>, String> {
+        let loaded = load_chunk::<M>(chunk, dir, self.mode, self.config, self.dimension)?;
+        Ok(loaded
+            .local(user_id)
+            .map(|local| (loaded.vector(local), loaded.index.metadata_by_id(local))))
+    }
+
+    /// Metadata of every current point.
+    pub fn metadata<M: Metric>(
+        &self,
+        chunk: &Chunk,
+        dir: &Path,
+    ) -> Result<Vec<(u32, HashMap<String, String>)>, String> {
+        let loaded = load_chunk::<M>(chunk, dir, self.mode, self.config, self.dimension)?;
+        let live = chunk.live.read().clone();
+        Ok(loaded
+            .ids
+            .iter()
+            .enumerate()
+            .filter(|(_, &user)| user != u32::MAX && live.contains(user))
+            .map(|(local, &user)| (user, loaded.index.metadata_by_id(local as u32)))
+            .collect())
+    }
+
+    /// Searches one chunk. `query` is the full (normalized) query, `params.top_k` the
+    /// number of candidates; with `rerank` they are re-scored on exact vectors.
+    pub fn search<M: Metric>(
+        &self,
+        chunk: &Chunk,
+        dir: &Path,
+        query: &[f64],
+        filters: &HashMap<String, String>,
+        complex_filters: &[FilterExpr],
+        params: &SearchParams,
+        rerank: bool,
+    ) -> Result<Vec<ChunkHit>, String> {
+        let loaded = load_chunk::<M>(chunk, dir, self.mode, self.config, self.dimension)?;
+        let index_query = crate::collection::mrl_prefix::<M>(query, loaded.index.dimension);
+        let mut params = params.clone();
+        params.mrl_dimension = params.mrl_dimension.filter(|&d| d < loaded.index.dimension);
+        let include_metadata = loaded.index.has_nonempty_metadata() && !params.skip_metadata;
+        let hits = loaded
             .index
-            .peek_all()
+            .search(&index_query, filters, complex_filters, &params);
+        let live = chunk.live.read().clone();
+        let mut out: Vec<ChunkHit> = hits
             .into_iter()
-            .filter_map(|(local_id, vec, meta)| {
-                let user_id = *ids.get(local_id as usize)?;
-                (user_id != u32::MAX).then_some((user_id, vec, meta))
-            })
-            .collect(),
-    ))
-}
-
-/// Searches a single chunk (loading it into the chunk cache on first use).
-///
-/// Returns hits resolved to global user IDs. Legacy chunks without a manifest
-/// yield no hits because their local IDs cannot be mapped back.
-#[allow(clippy::too_many_arguments, clippy::implicit_hasher)]
-pub fn search_chunk<M: Metric>(
-    chunk_dir: &Path,
-    query: &[f64],
-    k: usize,
-    ef_search: usize,
-    filters: &HashMap<String, String>,
-    complex_filters: &[FilterExpr],
-    mode: QuantizationMode,
-    config: &Arc<GlobalConfig>,
-    use_wasserstein: bool,
-) -> Result<Vec<ChunkHit>, String> {
-    let chunk = load_chunk::<M>(chunk_dir, mode, config, query.len())?;
-    let Some(ids) = chunk.ids.as_ref() else {
-        return Ok(Vec::new());
-    };
-
-    let params = hyperspace_core::SearchParams {
-        top_k: k,
-        ef_search,
-        hybrid_query: None,
-        hybrid_alpha: None,
-        component_weights: None,
-        use_wasserstein,
-        bm25_options: None,
-        fusion_method: None,
-        mrl_dimension: None,
-        include_payload: false,
-        use_wave: false,
-        skip_metadata: false,
-        defer_rerank: false,
-    };
-
-    let include_metadata = chunk.index.has_nonempty_metadata();
-    let results = chunk.index.search(query, filters, complex_filters, &params);
-    Ok(results
-        .into_iter()
-        .filter_map(|(local_id, distance)| {
-            let user_id = *ids.get(local_id as usize)?;
-            let metadata = if include_metadata {
-                chunk
-                    .index
-                    .metadata
-                    .forward
-                    .get(&local_id)
-                    .map(|m| m.clone())
-                    .unwrap_or_default()
-            } else {
-                HashMap::new()
-            };
-            Some(ChunkHit {
-                user_id,
-                distance,
-                metadata,
-            })
-        })
-        .collect())
-}
-
-/// Searches multiple chunks in parallel on the Rayon pool and merges the top-`k`.
-///
-/// Must be called from a blocking context (e.g. inside `spawn_blocking`).
-#[allow(clippy::too_many_arguments, clippy::implicit_hasher)]
-pub fn scatter_gather_search<M: Metric>(
-    chunk_dirs: &[PathBuf],
-    query: &[f64],
-    k: usize,
-    ef_search: usize,
-    filters: &HashMap<String, String>,
-    complex_filters: &[FilterExpr],
-    mode: QuantizationMode,
-    config: &Arc<GlobalConfig>,
-    use_wasserstein: bool,
-) -> Vec<ChunkHit> {
-    let mut all: Vec<ChunkHit> = chunk_dirs
-        .par_iter()
-        .flat_map_iter(|dir| {
-            match search_chunk::<M>(
-                dir,
-                query,
-                k,
-                ef_search,
-                filters,
-                complex_filters,
-                mode,
-                config,
-                use_wasserstein,
-            ) {
-                Ok(hits) => hits,
-                Err(e) => {
-                    eprintln!("⚠️ ChunkSearcher: Failed to search chunk: {e}");
-                    Vec::new()
+            .filter_map(|(local, distance)| {
+                let user_id = *loaded.ids.get(local as usize)?;
+                // The point may have been superseded after the index was searched.
+                if !live.contains(user_id) {
+                    return None;
                 }
-            }
-        })
-        .collect();
-    all.sort_by(|a, b| a.distance.total_cmp(&b.distance));
-    all.truncate(k);
-    all
+                let exact = rerank
+                    .then(|| loaded.exact.as_ref().and_then(|e| e.get(local)))
+                    .flatten()
+                    .map(|v| {
+                        let v: Vec<f64> = v.into_iter().map(f64::from).collect();
+                        let n = v.len().min(query.len());
+                        M::distance(&v[..n], &query[..n])
+                    });
+                Some(ChunkHit {
+                    user_id,
+                    distance: exact.unwrap_or(distance),
+                    metadata: if include_metadata {
+                        loaded.index.metadata_by_id(local)
+                    } else {
+                        HashMap::new()
+                    },
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| a.distance.total_cmp(&b.distance));
+        Ok(out)
+    }
+
+    /// Searches several chunks in parallel; hits are merged nearest first. Must run where
+    /// blocking is allowed. A chunk that cannot be read fails the search: silently leaving
+    /// its points out would look like they do not exist.
+    pub fn search_all<M: Metric>(
+        &self,
+        set: &ChunkSet,
+        chunks: &[Arc<Chunk>],
+        query: &[f64],
+        filters: &HashMap<String, String>,
+        complex_filters: &[FilterExpr],
+        params: &SearchParams,
+        rerank: bool,
+    ) -> Result<Vec<ChunkHit>, String> {
+        let parts: Result<Vec<Vec<ChunkHit>>, String> = chunks
+            .par_iter()
+            .map(|chunk| {
+                // One by one: tiered storage need not have all of them on the disk at once.
+                let dir = set.local_path(chunk)?;
+                self.search::<M>(chunk, &dir, query, filters, complex_filters, params, rerank)
+            })
+            .collect();
+        let mut all: Vec<ChunkHit> = parts?.into_iter().flatten().collect();
+        all.sort_by(|a, b| a.distance.total_cmp(&b.distance));
+        all.truncate(params.top_k);
+        Ok(all)
+    }
 }
 
 #[cfg(test)]

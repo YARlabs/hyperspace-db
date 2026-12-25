@@ -26,6 +26,8 @@ pub struct MigrationReport {
     pub collection_name: String,
     pub vector_count: usize,
     pub duration_ms: u128,
+    /// Why the collection was left as it was.
+    pub error: Option<String>,
 }
 
 /// HyperspaceDB Automatic Migration Engine (v3.x -> v4.0.0).
@@ -40,6 +42,9 @@ pub struct MigrationReport {
 ///    with robust fallback to dequantizing chunk_0.hyp.
 /// 3. Verified persistence: ensures all shards flush WriteBuffers and save index.snap snapshots before completion.
 pub struct MigrationEngine;
+
+/// Marks a target directory until the conversion is complete.
+const IN_PROGRESS: &str = ".migration_in_progress";
 
 impl MigrationEngine {
     /// Discovers all legacy collections and migrates them to v4 format.
@@ -59,7 +64,9 @@ impl MigrationEngine {
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false)
         {
-            println!("⏭️ [MigrationEngine] V3 migration disabled via HS_DISABLE_V3_MIGRATION.");
+            tracing::info!(
+                "⏭️ [MigrationEngine] V3 migration disabled via HS_DISABLE_V3_MIGRATION."
+            );
             return Ok(Vec::new());
         }
 
@@ -70,14 +77,28 @@ impl MigrationEngine {
 
         fs::create_dir_all(v4_data_dir).map_err(|e| e.to_string())?;
 
+        Self::resume_in_place(v4_data_dir, &migrated_archive_dir)?;
+
         let is_already_migrated = |col_name: &str| -> bool {
             let target = v4_data_dir.join(col_name);
             // 1. Explicit completion manifest in v4 directory
             if target.join(".migration_v4_complete.json").exists() {
                 return true;
             }
+            if target.join(IN_PROGRESS).exists() {
+                return false;
+            }
             // 2. Collection exists with v4 shards and non-empty index snapshots
             if target.join("meta.json").exists() {
+                // 4.3.0 keeps snapshots in chunk directories once something was sealed.
+                let sealed = fs::read_dir(target.join("shard_0")).is_ok_and(|entries| {
+                    entries.flatten().any(|e| {
+                        e.path().is_dir() && e.file_name().to_string_lossy().ends_with(".hyp")
+                    })
+                });
+                if sealed {
+                    return true;
+                }
                 let shard0_snap = target.join("shard_0").join("index.snap");
                 if shard0_snap.exists() {
                     if let Ok(meta) = fs::metadata(&shard0_snap) {
@@ -105,7 +126,7 @@ impl MigrationEngine {
                                 if !is_already_migrated(name) {
                                     candidate_dirs.push((name.to_string(), path));
                                 } else {
-                                    println!("⏭️ [MigrationEngine] Collection '{name}' already migrated to v4. Skipping to protect data.");
+                                    tracing::info!("⏭️ [MigrationEngine] Collection '{name}' already migrated to v4. Skipping to protect data.");
                                 }
                             }
                         }
@@ -136,7 +157,7 @@ impl MigrationEngine {
                             if !is_already_migrated(dir_name) {
                                 candidate_dirs.push((dir_name.to_string(), path));
                             } else {
-                                println!("⏭️ [MigrationEngine] Collection '{dir_name}' already migrated to v4. Skipping to protect data.");
+                                tracing::info!("⏭️ [MigrationEngine] Collection '{dir_name}' already migrated to v4. Skipping to protect data.");
                             }
                         }
                     }
@@ -148,7 +169,7 @@ impl MigrationEngine {
             return Ok(Vec::new());
         }
 
-        println!(
+        tracing::info!(
             "🔄 [MigrationEngine] Found {} legacy v3.x collection(s) to migrate to v4.0.0 (from {} to {})",
             candidate_dirs.len(),
             legacy_v3_dir.display(),
@@ -159,7 +180,7 @@ impl MigrationEngine {
 
         for (col_name, source_path) in candidate_dirs {
             let start = Instant::now();
-            println!(
+            tracing::info!(
                 "🚀 [MigrationEngine] Migrating '{col_name}' from {} to v4 format in {}...",
                 source_path.display(),
                 v4_data_dir.display()
@@ -187,14 +208,25 @@ impl MigrationEngine {
                     let _ = fs::remove_dir_all(&staging_dir);
                 }
                 if let Err(e) = fs::rename(&source_path, &staging_dir) {
-                    eprintln!("❌ [MigrationEngine] Failed to stage legacy directory '{col_name}' for in-place migration: {e}");
+                    tracing::error!("❌ [MigrationEngine] Failed to stage legacy directory '{col_name}' for in-place migration: {e}");
                     continue;
                 }
                 staging_dir
             } else {
-                // If target directory previously had a broken/partial attempt, clean it up before retrying
-                if target_col_dir.exists() {
-                    let _ = fs::remove_dir_all(&target_col_dir);
+                // A partial attempt starts over; anything else there is kept.
+                if target_col_dir.join(IN_PROGRESS).exists() {
+                    fs::remove_dir_all(&target_col_dir).map_err(|e| e.to_string())?;
+                } else if target_col_dir.exists() {
+                    let kept = v4_data_dir.join(format!(".replaced-{col_name}"));
+                    tracing::warn!(
+                        "[MigrationEngine] '{col_name}' already exists and looks unfinished: \
+                         kept as {}",
+                        kept.display()
+                    );
+                    if kept.exists() {
+                        fs::remove_dir_all(&kept).map_err(|e| e.to_string())?;
+                    }
+                    fs::rename(&target_col_dir, &kept).map_err(|e| e.to_string())?;
                 }
                 source_path.clone()
             };
@@ -203,7 +235,7 @@ impl MigrationEngine {
             {
                 Ok(vector_count) => {
                     let duration = start.elapsed().as_millis();
-                    println!(
+                    tracing::info!(
                         "✅ [MigrationEngine] Successfully migrated '{col_name}' ({vector_count} vectors in {duration} ms)"
                     );
 
@@ -225,6 +257,8 @@ impl MigrationEngine {
                         manifest_json,
                     );
 
+                    let _ = fs::remove_file(target_col_dir.join(IN_PROGRESS));
+
                     // Archive source files to legacy_v3_migrated/{col_name}
                     let _ = fs::create_dir_all(&migrated_archive_dir);
                     let archive_target = migrated_archive_dir.join(&col_name);
@@ -234,10 +268,17 @@ impl MigrationEngine {
                         collection_name: col_name,
                         vector_count,
                         duration_ms: duration,
+                        error: None,
                     });
                 }
                 Err(e) => {
-                    eprintln!("❌ [MigrationEngine] Failed to migrate '{col_name}': {e}. Cleaning up partial target directory.");
+                    tracing::error!("❌ [MigrationEngine] Failed to migrate '{col_name}': {e}. Cleaning up partial target directory.");
+                    reports.push(MigrationReport {
+                        collection_name: col_name.clone(),
+                        vector_count: 0,
+                        duration_ms: start.elapsed().as_millis(),
+                        error: Some(e),
+                    });
                     let _ = fs::remove_dir_all(&target_col_dir);
                     if in_place {
                         let _ = fs::rename(&actual_source, &source_path);
@@ -253,6 +294,31 @@ impl MigrationEngine {
         }
 
         Ok(reports)
+    }
+
+    /// Takes up in-place conversions that were interrupted after the original was moved to
+    /// the staging directory: finished ones are archived, others start over.
+    fn resume_in_place(data_dir: &Path, archive: &Path) -> Result<(), String> {
+        let staging = data_dir.join(".migrating_v3");
+        let Ok(staged) = fs::read_dir(&staging) else {
+            return Ok(());
+        };
+        for source in staged.flatten() {
+            let name = source.file_name();
+            let target = data_dir.join(&name);
+            if target.join(".migration_v4_complete.json").exists() {
+                fs::create_dir_all(archive).map_err(|e| e.to_string())?;
+                Self::archive_source_directory(&source.path(), &archive.join(&name));
+                continue;
+            }
+            // Nothing served this directory yet: the server starts after the conversion.
+            if target.exists() {
+                fs::remove_dir_all(&target).map_err(|e| e.to_string())?;
+            }
+            fs::rename(source.path(), &target).map_err(|e| e.to_string())?;
+        }
+        let _ = fs::remove_dir(&staging);
+        Ok(())
     }
 
     /// Checks if a directory contains v3.x collection markers (meta.json and/or chunk_*.hyp).
@@ -293,25 +359,25 @@ impl MigrationEngine {
             let _ = fs::remove_dir_all(target);
         }
         if let Err(e) = fs::rename(source, target) {
-            eprintln!(
+            tracing::warn!(
                 "⚠️ [MigrationEngine] fs::rename failed ({e}), attempting fallback copy + remove..."
             );
             if Self::copy_dir_all(source, target).is_ok() {
                 let _ = fs::remove_dir_all(source);
-                println!(
+                tracing::info!(
                     "📦 [MigrationEngine] Archived legacy files to {}",
                     target.display()
                 );
             } else {
                 // If even copy failed, place a .legacy_migrated sentinel so it is never rescanned
                 let _ = fs::write(source.join(".legacy_migrated"), "MIGRATED_TO_V4");
-                eprintln!(
+                tracing::warn!(
                     "⚠️ [MigrationEngine] Placed .legacy_migrated sentinel in {}",
                     source.display()
                 );
             }
         } else {
-            println!(
+            tracing::info!(
                 "📦 [MigrationEngine] Archived legacy files to {}",
                 target.display()
             );
@@ -339,6 +405,7 @@ impl MigrationEngine {
         col_name: &str,
     ) -> Result<usize, String> {
         fs::create_dir_all(target_dir).map_err(|e| e.to_string())?;
+        fs::write(target_dir.join(IN_PROGRESS), b"").map_err(|e| e.to_string())?;
 
         // 1. Load or synthesize metadata
         let mut meta = if let Ok(m) = CollectionMetadata::load(source_dir) {
@@ -379,6 +446,9 @@ impl MigrationEngine {
         let mut valid_id_set: Option<std::collections::HashSet<u64>> = None;
         let mut reverse_id_map: HashMap<u32, u32> = HashMap::new();
         let mut loaded_clock: u64 = 0;
+        // Written by a 4.3.0+ classic engine: the log no longer has everything, and only
+        // the engine itself knows the layout.
+        let mut current_format = false;
 
         if let Ok(s) = fs::read_to_string(&state_path) {
             if let Ok(st) = serde_json::from_str::<serde_json::Value>(&s) {
@@ -398,6 +468,7 @@ impl MigrationEngine {
                         }
                     }
                 }
+                current_format = st.get("wal_applied_through").is_some_and(|v| v.is_u64());
                 if let Some(c) = st.get("last_persisted_clock").and_then(|c| c.as_u64()) {
                     loaded_clock = c;
                 }
@@ -422,19 +493,29 @@ impl MigrationEngine {
                 )
                 .await?;
 
+                v4_col.set_importing(true);
                 let mut migrated = 0;
 
                 // Priority 1: Ingest via WAL log if present (Lossless f64 fidelity + full metadata + exact clocks)
                 let wal_path = source_dir.join("wal.log");
-                let mut wal_entries = Vec::new();
-                if wal_path.exists() && fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0) > 0 {
-                    let _ = hyperspace_store::wal::Wal::replay(&wal_path, |entry| {
-                        wal_entries.push(entry);
-                    });
+                let mut wal_files = Vec::new();
+                if current_format {
+                    migrated = Self::copy_collection::<$M>(source_dir, &v4_col, quant_mode, dim)
+                        .await?;
+                } else if wal_path.exists() && fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0) > 0 {
+                    wal_files = hyperspace_store::wal::Wal::frozen_segments(&wal_path)
+                        .into_iter()
+                        .map(|(_, p)| p)
+                        .chain([wal_path.clone()])
+                        .collect();
                 }
 
-                if !wal_entries.is_empty() {
-                    for entry in wal_entries {
+                let mut wal_has_entries = false;
+                for file in &wal_files {
+                    let mut entries = crate::storage_util::replay_stream(file);
+                    while let Some(entry) = entries.recv().await {
+                        let entry = entry?;
+                        wal_has_entries = true;
                         match entry {
                             hyperspace_store::wal::WalEntry::Insert {
                                 id,
@@ -513,7 +594,11 @@ impl MigrationEngine {
                                 migrated += 1;
                             }
                             hyperspace_store::wal::WalEntry::Delete { id, .. } => {
-                                let _ = v4_col.delete_u64(id);
+                                // u32 ids are stored unchanged, larger ones per shard.
+                                match u32::try_from(id) {
+                                    Ok(id) => v4_col.delete(id).await?,
+                                    Err(_) => v4_col.delete_u64(id).await?,
+                                }
                                 if migrated > 0 {
                                     migrated -= 1;
                                 }
@@ -523,7 +608,8 @@ impl MigrationEngine {
                             }
                         }
                     }
-                } else {
+                }
+                if !wal_has_entries && !current_format {
                     // Priority 2: Fallback to reading chunk_*.hyp and state.json
                     let element_size = Self::calculate_element_size(quant_mode, dim);
                     let legacy_store = VectorStore::new(source_dir, element_size);
@@ -610,6 +696,7 @@ impl MigrationEngine {
 
                 // 3. Guarantee all asynchronous background indexing drains and persists snapshot to disk
                 v4_col.flush_and_snapshot().await?;
+                v4_col.set_importing(false);
                 migrated
             }};
         }
@@ -623,6 +710,61 @@ impl MigrationEngine {
         };
 
         Ok(migrated_count)
+    }
+
+    /// Copies every point and payload of a single-shard collection of the current format.
+    async fn copy_collection<M: hyperspace_core::Metric>(
+        source_dir: &Path,
+        target: &crate::sharded_engine::ShardedCollection<M>,
+        quant_mode: hyperspace_core::QuantizationMode,
+        dim: usize,
+    ) -> Result<usize, String> {
+        use hyperspace_core::Collection;
+        let (tx, _) = tokio::sync::broadcast::channel(16);
+        let schema = CollectionMetadata::load(source_dir)
+            .map_err(|e| format!("Cannot read meta.json: {e}"))?
+            .get_schema();
+        let source = crate::collection::CollectionImpl::<M>::new(
+            "migration".to_string(),
+            "v4_migrator".to_string(),
+            source_dir.to_path_buf(),
+            source_dir.join("wal.log"),
+            quant_mode,
+            tx,
+            dim,
+            schema,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        let mut copied = 0;
+        for ids in source.point_ids().chunks(1_000) {
+            let points: Vec<_> = source
+                .get_points(ids)
+                .into_iter()
+                .map(|(id, vector, meta)| (vector, id, meta))
+                .collect();
+            if points.len() != ids.len() {
+                return Err(format!(
+                    "{} points could not be read",
+                    ids.len() - points.len()
+                ));
+            }
+            let clock = source.last_clock();
+            target
+                .insert_batch(points, clock, hyperspace_core::Durability::Default)
+                .await?;
+            let payloads: Vec<(u32, Vec<u8>)> = ids
+                .iter()
+                .copied()
+                .zip(source.fetch_payloads(ids).await)
+                .filter_map(|(id, blob)| Some((id, blob?)))
+                .collect();
+            if !payloads.is_empty() {
+                target.insert_payload_batch(payloads).await?;
+            }
+            copied += ids.len();
+        }
+        Ok(copied)
     }
 
     /// Calculates legacy element size in bytes matching v3 storage format.
@@ -857,471 +999,4 @@ impl MigrationEngine {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use tempfile::tempdir;
-
-    #[tokio::test]
-    async fn test_auto_migration_v3_to_v4() {
-        let base_dir = tempdir().unwrap();
-        let data_dir = base_dir.path();
-
-        // 1. Create a simulated legacy collection in data/legacy_v3/legacy_items
-        let legacy_col = data_dir.join("legacy_v3").join("legacy_items");
-        fs::create_dir_all(&legacy_col).unwrap();
-
-        // Create meta.json
-        let meta = CollectionMetadata {
-            dimension: Some(4),
-            metric: Some("euclidean".to_string()),
-            quantization: "none".to_string(),
-            sharded: false,
-            encrypted: false,
-            vector_count: 0,
-            shards: None,
-            schema: Some(CollectionSchema {
-                components: vec![hyperspace_proto::hyperspace::VectorComponent {
-                    name: "default".to_string(),
-                    metric: "euclidean".to_string(),
-                    full_dimension: 4,
-                    weight: 1.0,
-                }],
-                cascade_pipeline: vec![],
-                encrypted: Some(false),
-            }),
-        };
-        meta.save(&legacy_col).unwrap();
-
-        // Write some vectors into legacy VectorStore
-        let element_size = 4 * 8; // 4 * f64 = 32 bytes
-        let store = VectorStore::new(&legacy_col, element_size);
-        for i in 0..5 {
-            let vec: Vec<f64> = vec![i as f64, (i * 2) as f64, (i * 3) as f64, (i * 4) as f64];
-            let mut bytes = Vec::new();
-            for f in vec {
-                bytes.extend_from_slice(&f.to_le_bytes());
-            }
-            store.append(&bytes).unwrap();
-        }
-        assert_eq!(store.count(), 5);
-
-        // 2. Run startup migration!
-        let reports = MigrationEngine::run_startup_migration(data_dir)
-            .await
-            .unwrap();
-        assert_eq!(reports.len(), 1);
-        assert_eq!(reports[0].collection_name, "legacy_items");
-        assert_eq!(reports[0].vector_count, 5);
-
-        // 3. Verify that v4 directory now exists and legacy files are archived
-        let v4_col_dir = data_dir.join("v4").join("legacy_items");
-        assert!(v4_col_dir.exists());
-        assert!(v4_col_dir.join("meta.json").exists());
-        assert!(v4_col_dir.join(".migration_v4_complete.json").exists());
-
-        // Verify archived to legacy_v3_migrated
-        let archived = data_dir.join("legacy_v3_migrated").join("legacy_items");
-        assert!(archived.exists());
-
-        // 4. Running migration again should find 0 candidates (idempotent)
-        let reports2 = MigrationEngine::run_startup_migration(data_dir)
-            .await
-            .unwrap();
-        assert!(reports2.is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_migration_from_data_to_data_v4() {
-        let base_dir = tempdir().unwrap();
-        let legacy_data_dir = base_dir.path().join("data");
-        let v4_data_dir = base_dir.path().join("data_v4");
-
-        // 1. Simulate v3 folder "data/documents"
-        let legacy_col = legacy_data_dir.join("documents");
-        fs::create_dir_all(&legacy_col).unwrap();
-
-        let meta = CollectionMetadata {
-            dimension: Some(4),
-            metric: Some("euclidean".to_string()),
-            quantization: "none".to_string(),
-            sharded: false,
-            encrypted: false,
-            vector_count: 0,
-            shards: None,
-            schema: Some(CollectionSchema {
-                components: vec![hyperspace_proto::hyperspace::VectorComponent {
-                    name: "default".to_string(),
-                    metric: "euclidean".to_string(),
-                    full_dimension: 4,
-                    weight: 1.0,
-                }],
-                cascade_pipeline: vec![],
-                encrypted: Some(false),
-            }),
-        };
-        meta.save(&legacy_col).unwrap();
-
-        let element_size = 4 * 8;
-        let store = VectorStore::new(&legacy_col, element_size);
-        for i in 0..10 {
-            let vec: Vec<f64> = vec![i as f64, 1.0, 2.0, 3.0];
-            let mut bytes = Vec::new();
-            for f in vec {
-                bytes.extend_from_slice(&f.to_le_bytes());
-            }
-            store.append(&bytes).unwrap();
-        }
-
-        // 2. Run migration from `data` into `data_v4`
-        let reports =
-            MigrationEngine::run_startup_migration_with_legacy(&v4_data_dir, &legacy_data_dir)
-                .await
-                .unwrap();
-        assert_eq!(reports.len(), 1);
-        assert_eq!(reports[0].collection_name, "documents");
-        assert_eq!(reports[0].vector_count, 10);
-
-        // 3. Verify destination in data_v4/documents
-        let v4_col = v4_data_dir.join("documents");
-        assert!(v4_col.exists());
-        assert!(v4_col.join("meta.json").exists());
-        assert!(v4_col.join(".migration_v4_complete.json").exists());
-
-        // 4. Verify archive in data/legacy_v3_migrated/documents
-        let archived = legacy_data_dir.join("legacy_v3_migrated").join("documents");
-        assert!(archived.exists());
-
-        // 5. Subsequent run should NOT re-migrate documents
-        let reports2 =
-            MigrationEngine::run_startup_migration_with_legacy(&v4_data_dir, &legacy_data_dir)
-                .await
-                .unwrap();
-        assert!(reports2.is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_migration_with_wal_log_hybrid() {
-        let base_dir = tempdir().unwrap();
-        let legacy_data_dir = base_dir.path().join("data");
-        let v4_data_dir = base_dir.path().join("data_v4");
-
-        let legacy_col = legacy_data_dir.join("hybrid_col");
-        fs::create_dir_all(&legacy_col).unwrap();
-
-        let meta = CollectionMetadata {
-            dimension: Some(801),
-            metric: Some("hybrid".to_string()),
-            quantization: "medium_plus".to_string(),
-            sharded: false,
-            encrypted: false,
-            vector_count: 0,
-            shards: None,
-            schema: Some(CollectionSchema {
-                components: vec![hyperspace_proto::hyperspace::VectorComponent {
-                    name: "default".to_string(),
-                    metric: "hybrid".to_string(),
-                    full_dimension: 801,
-                    weight: 1.0,
-                }],
-                cascade_pipeline: vec![],
-                encrypted: Some(false),
-            }),
-        };
-        meta.save(&legacy_col).unwrap();
-
-        // Write into WAL log
-        let wal_path = legacy_col.join("wal.log");
-        let mut wal =
-            hyperspace_store::wal::Wal::new(&wal_path, hyperspace_store::wal::WalSyncMode::Strict)
-                .unwrap();
-        let mut test_vec = vec![0.1f64; 801];
-        // Ensure lorentz time coordinate is hyperbolic
-        test_vec[0] = 5.0;
-        let mut metadata = HashMap::new();
-        metadata.insert("title".to_string(), "governance rule".to_string());
-
-        wal.append(1001, &test_vec, &metadata, 1).unwrap();
-        wal.sync().unwrap();
-
-        let reports =
-            MigrationEngine::run_startup_migration_with_legacy(&v4_data_dir, &legacy_data_dir)
-                .await
-                .unwrap();
-        assert_eq!(reports.len(), 1);
-        assert_eq!(reports[0].collection_name, "hybrid_col");
-        assert_eq!(reports[0].vector_count, 1);
-
-        // Verify that v4 shards have snapshots
-        let shard0_snap = v4_data_dir
-            .join("hybrid_col")
-            .join("shard_0")
-            .join("index.snap");
-        assert!(shard0_snap.exists());
-
-        // Second run must be idempotent
-        let reports2 =
-            MigrationEngine::run_startup_migration_with_legacy(&v4_data_dir, &legacy_data_dir)
-                .await
-                .unwrap();
-        assert!(reports2.is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_in_place_migration_same_volume() {
-        let base_dir = tempdir().unwrap();
-        // In container mounts (Docker/K8s), legacy data and v4 target are both in /app/data
-        let shared_data_dir = base_dir.path().join("data");
-
-        let col_dir = shared_data_dir.join("inplace_col");
-        fs::create_dir_all(&col_dir).unwrap();
-
-        let meta = CollectionMetadata {
-            dimension: Some(128),
-            metric: Some("cosine".to_string()),
-            quantization: "none".to_string(),
-            sharded: false,
-            encrypted: false,
-            vector_count: 0,
-            shards: None,
-            schema: None,
-        };
-        meta.save(&col_dir).unwrap();
-
-        let wal_path = col_dir.join("wal.log");
-        let mut wal =
-            hyperspace_store::wal::Wal::new(&wal_path, hyperspace_store::wal::WalSyncMode::Strict)
-                .unwrap();
-        let test_vec = vec![0.5f64; 128];
-        let mut metadata = HashMap::new();
-        metadata.insert("tag".to_string(), "in_place_test".to_string());
-        wal.append(1, &test_vec, &metadata, 1).unwrap();
-        wal.sync().unwrap();
-
-        // Run migration where v4_data_dir == legacy_v3_dir
-        let reports =
-            MigrationEngine::run_startup_migration_with_legacy(&shared_data_dir, &shared_data_dir)
-                .await
-                .unwrap();
-        assert_eq!(reports.len(), 1);
-        assert_eq!(reports[0].collection_name, "inplace_col");
-        assert_eq!(reports[0].vector_count, 1);
-
-        // Verify v4 structure exists in inplace_col
-        assert!(col_dir.join("shard_0").is_dir());
-        assert!(col_dir.join(".migration_v4_complete.json").exists());
-
-        // Verify archive directory exists in shared_data_dir/legacy_v3_migrated/inplace_col
-        let archived = shared_data_dir
-            .join("legacy_v3_migrated")
-            .join("inplace_col");
-        assert!(archived.exists());
-
-        // Subsequent run should detect v4 shard_0 and .migration_v4_complete.json and do nothing
-        let reports2 =
-            MigrationEngine::run_startup_migration_with_legacy(&shared_data_dir, &shared_data_dir)
-                .await
-                .unwrap();
-        assert!(reports2.is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_issue_19_v3_to_v4_migration_does_not_resurrect_deleted_points_wal() {
-        let base_dir = tempdir().unwrap();
-        let legacy_data_dir = base_dir.path().join("data_v3");
-        let v4_data_dir = base_dir.path().join("data_v4");
-
-        let col_dir = legacy_data_dir.join("repro");
-        fs::create_dir_all(&col_dir).unwrap();
-
-        // 1. Setup metadata for 8-dim euclidean
-        let meta = CollectionMetadata {
-            dimension: Some(8),
-            metric: Some("euclidean".to_string()),
-            quantization: "none".to_string(),
-            sharded: false,
-            encrypted: false,
-            vector_count: 0,
-            shards: None,
-            schema: None,
-        };
-        meta.save(&col_dir).unwrap();
-
-        // 2. Setup WAL log with inserts for IDs 1, 2, 3 (simulating v3 insertion before delete)
-        let wal_path = col_dir.join("wal.log");
-        let mut wal =
-            hyperspace_store::wal::Wal::new(&wal_path, hyperspace_store::wal::WalSyncMode::Strict)
-                .unwrap();
-        for i in 1..=3 {
-            let vec = vec![i as f64; 8];
-            let mut metadata = HashMap::new();
-            metadata.insert("text".to_string(), format!("point {i}"));
-            wal.append(i, &vec, &metadata, i as u64).unwrap();
-        }
-        wal.sync().unwrap();
-
-        // 3. Setup state.json where point 2 was deleted and snapshot was saved
-        // id_map only contains 1 and 3; reverse_id_map only contains 0->1, 2->3
-        let state = serde_json::json!({
-            "id_map": {
-                "1": 0,
-                "3": 2
-            },
-            "reverse_id_map": {
-                "0": 1,
-                "2": 3
-            },
-            "buckets": vec![0u64; 1024],
-            "last_persisted_clock": 3
-        });
-        fs::write(
-            col_dir.join("state.json"),
-            serde_json::to_string(&state).unwrap(),
-        )
-        .unwrap();
-
-        // 4. Run migration to v4
-        let reports =
-            MigrationEngine::run_startup_migration_with_legacy(&v4_data_dir, &legacy_data_dir)
-                .await
-                .unwrap();
-        assert_eq!(reports.len(), 1);
-        assert_eq!(reports[0].collection_name, "repro");
-        // MUST ONLY MIGRATE LIVE POINTS (1 and 3) -> vector_count must be 2, NOT 3!
-        assert_eq!(
-            reports[0].vector_count, 2,
-            "Resurrection detected! Expected 2 live vectors, but got {}",
-            reports[0].vector_count
-        );
-
-        // 5. Open migrated v4 collection and verify scroll and count
-        let target_col_dir = v4_data_dir.join("repro");
-        let (rep_tx, _) = tokio::sync::broadcast::channel(128);
-        let col =
-            crate::sharded_engine::ShardedCollection::<hyperspace_core::EuclideanMetric>::new(
-                "repro".to_string(),
-                "test_node".to_string(),
-                target_col_dir,
-                hyperspace_core::QuantizationMode::None,
-                rep_tx,
-                8,
-                meta.get_schema(),
-                None,
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(
-            col.count(),
-            2,
-            "Collection count must reflect 2 live points"
-        );
-        let points = col.scroll(100, 0, &[]);
-        let returned_ids: Vec<u32> = points.into_iter().map(|(id, _, _)| id).collect();
-        assert_eq!(returned_ids.len(), 2);
-        assert!(returned_ids.contains(&1));
-        assert!(returned_ids.contains(&3));
-        assert!(
-            !returned_ids.contains(&2),
-            "Point 2 MUST NOT be present in scroll!"
-        );
-
-        let fetched = col.get_points(&[1, 2, 3]);
-        let fetched_ids: Vec<u32> = fetched.into_iter().map(|(id, _, _)| id).collect();
-        assert_eq!(fetched_ids.len(), 2);
-        assert!(
-            !fetched_ids.contains(&2),
-            "Point 2 MUST NOT be returned by get_points!"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_issue_19_v3_to_v4_migration_does_not_resurrect_deleted_points_chunks() {
-        let base_dir = tempdir().unwrap();
-        let legacy_data_dir = base_dir.path().join("data_v3");
-        let v4_data_dir = base_dir.path().join("data_v4");
-
-        let col_dir = legacy_data_dir.join("repro_chunk");
-        fs::create_dir_all(&col_dir).unwrap();
-
-        let meta = CollectionMetadata {
-            dimension: Some(8),
-            metric: Some("euclidean".to_string()),
-            quantization: "none".to_string(),
-            sharded: false,
-            encrypted: false,
-            vector_count: 0,
-            shards: None,
-            schema: None,
-        };
-        meta.save(&col_dir).unwrap();
-
-        // Write 3 raw 8-dim f64 vectors into chunk_0.hyp (each is 8 * 8 = 64 bytes)
-        let chunk_file = col_dir.join("chunk_0.hyp");
-        let mut chunk_bytes = Vec::new();
-        for i in 1..=3 {
-            for _ in 0..8 {
-                chunk_bytes.extend_from_slice(&(i as f64).to_le_bytes());
-            }
-        }
-        fs::write(&chunk_file, &chunk_bytes).unwrap();
-
-        // state.json indicates point 2 (internal_id 1) was deleted
-        let state = serde_json::json!({
-            "id_map": {
-                "1": 0,
-                "3": 2
-            },
-            "reverse_id_map": {
-                "0": 1,
-                "2": 3
-            },
-            "buckets": vec![0u64; 1024],
-            "last_persisted_clock": 3
-        });
-        fs::write(
-            col_dir.join("state.json"),
-            serde_json::to_string(&state).unwrap(),
-        )
-        .unwrap();
-
-        // Run migration (no wal.log, Priority 2 Chunk path)
-        let reports =
-            MigrationEngine::run_startup_migration_with_legacy(&v4_data_dir, &legacy_data_dir)
-                .await
-                .unwrap();
-        assert_eq!(reports.len(), 1);
-        assert_eq!(reports[0].collection_name, "repro_chunk");
-        assert_eq!(
-            reports[0].vector_count, 2,
-            "Chunk migration resurrected deleted slot! Expected 2, got {}",
-            reports[0].vector_count
-        );
-
-        let target_col_dir = v4_data_dir.join("repro_chunk");
-        let (rep_tx, _) = tokio::sync::broadcast::channel(128);
-        let col =
-            crate::sharded_engine::ShardedCollection::<hyperspace_core::EuclideanMetric>::new(
-                "repro_chunk".to_string(),
-                "test_node".to_string(),
-                target_col_dir,
-                hyperspace_core::QuantizationMode::None,
-                rep_tx,
-                8,
-                meta.get_schema(),
-                None,
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(col.count(), 2);
-        let points = col.scroll(100, 0, &[]);
-        let returned_ids: Vec<u32> = points.into_iter().map(|(id, _, _)| id).collect();
-        assert_eq!(returned_ids.len(), 2);
-        assert!(returned_ids.contains(&1));
-        assert!(returned_ids.contains(&3));
-        assert!(
-            !returned_ids.contains(&2),
-            "Point 2 MUST NOT be present in scroll!"
-        );
-    }
-}
+mod tests;

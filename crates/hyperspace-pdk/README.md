@@ -61,12 +61,21 @@ serde_json = "1.0"
 ```toml
 name = "my_plugin"
 version = "0.1.0"
-api_version = 40200
+api_version = 40300
 library = "hs_my_plugin"
 author = "Your Team"
 description = "Custom HyperspaceDB extension"
 default_enabled = true
 ```
+
+### Which Servers a Plugin Fits
+
+A plugin and the server exchange Rust types, and Rust has no stable binary interface. So a plugin
+works only with servers of the same version that the **same compiler** built. The server compares both
+when it loads a plugin and refuses it with a message that names the difference.
+
+The official releases use the toolchain in `rust-toolchain.toml` of the release tag. Build your plugin
+with it, and again for every release of HyperspaceDB.
 
 ### Step 4: Implement `HsPlugin` and Export with `hs_export_plugin!` in `src/lib.rs`
 
@@ -152,6 +161,19 @@ cp target/release/libhs_my_plugin.dylib ./plugins/   # macOS (.so on Linux, .dll
 
 ---
 
+### Step 6: Sign and Distribute as `.hsp`
+
+A plugin runs as native code inside the server, so servers only install packages signed with a key they trust:
+
+```bash
+hyperspace-server plugin keygen plugin.key          # prints the public key
+hyperspace-server plugin pack ./plugins/hs-my-plugin --sign-key plugin.key
+```
+
+On the server, put the public key into `HS_PLUGIN_TRUSTED_KEYS` (several are separated by commas), then run `hyperspace-server plugin install <file>.hsp` or upload the package in the dashboard. `HS_PLUGIN_ALLOW_UNSIGNED=true` skips the check during development. Libraries you place in `./plugins/` yourself are loaded without a signature.
+
+---
+
 ## 3. Activating, Deactivating, and Hot-Reloading Plugins
 
 ### Option A: Via `.env` at Server Startup
@@ -171,22 +193,22 @@ HYPERSPACE_DISABLED_PLUGINS=
 
 1. **Inspect all plugins, their schemas, `source` (`builtin` vs `external:...`), and `enabled` status:**
    ```bash
-   curl http://localhost:8080/v1/extensions/schema
+   curl http://localhost:50050/v1/extensions/schema
    ```
 2. **Disable a plugin on the fly (skips its hooks and blocks procedure calls):**
    ```bash
-   curl -X POST http://localhost:8080/v1/extensions/git_ast/disable \
-     -H "Authorization: Bearer I_LOVE_HYPERSPACEDB"
+   curl -X POST http://localhost:50050/v1/extensions/git_ast/disable \
+     -H "Authorization: Bearer $HYPERSPACE_API_KEY"
    ```
 3. **Enable a plugin on the fly:**
    ```bash
-   curl -X POST http://localhost:8080/v1/extensions/git_ast/enable \
-     -H "Authorization: Bearer I_LOVE_HYPERSPACEDB"
+   curl -X POST http://localhost:50050/v1/extensions/git_ast/enable \
+     -H "Authorization: Bearer $HYPERSPACE_API_KEY"
    ```
 4. **Hot-reload newly added `.dylib` / `.so` plugins from `./plugins/` without restarting the server:**
    ```bash
-   curl -X POST http://localhost:8080/v1/extensions/reload \
-     -H "Authorization: Bearer I_LOVE_HYPERSPACEDB"
+   curl -X POST http://localhost:50050/v1/extensions/reload \
+     -H "Authorization: Bearer $HYPERSPACE_API_KEY"
    ```
 
 ---

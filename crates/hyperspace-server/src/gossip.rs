@@ -146,7 +146,7 @@ pub async fn start_gossip(
         .await;
     });
 
-    println!(
+    tracing::info!(
         "🌐 Gossip engine started on UDP:{gossip_port} — \
         set HS_GOSSIP_PEERS=<ip:port,...> to join a swarm"
     );
@@ -161,7 +161,7 @@ async fn run_listener(port: u16, my_node_id: String, registry: PeerRegistry) {
     let sock = match UdpSocket::bind(&bind_addr).await {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("⚠️ Gossip listener failed to bind {bind_addr}: {e}");
+            tracing::warn!("⚠️ Gossip listener failed to bind {bind_addr}: {e}");
             return;
         }
     };
@@ -173,7 +173,7 @@ async fn run_listener(port: u16, my_node_id: String, registry: PeerRegistry) {
                 handle_incoming(&buf[..len], peer_addr, &my_node_id, &registry).await;
             }
             Err(e) => {
-                eprintln!("⚠️ Gossip recv error: {e}");
+                tracing::warn!("⚠️ Gossip recv error: {e}");
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
         }
@@ -240,7 +240,7 @@ async fn run_broadcaster(
 ) {
     // Bind to any source port for sending
     let Ok(sock) = UdpSocket::bind("0.0.0.0:0").await else {
-        eprintln!("⚠️ Gossip broadcaster failed to bind");
+        tracing::warn!("⚠️ Gossip broadcaster failed to bind");
         return;
     };
 

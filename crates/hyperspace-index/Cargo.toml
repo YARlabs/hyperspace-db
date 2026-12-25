@@ -1,13 +1,13 @@
 [package]
 name = "hyperspace-index"
-version = "4.2.5"
+version = "4.3.0"
 edition = "2021"
 
 [dependencies]
+tracing = { workspace = true }
 parking_lot = "0.12"
 rand = "0.8"
 smallvec = { workspace = true }
-ordered-float = "4.0"
 hyperspace-core = { path = "../hyperspace-core" }
 hyperspace-store = { path = "../hyperspace-store", default-features = false }
 rkyv = { workspace = true, features = ["validation"] }

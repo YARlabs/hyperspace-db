@@ -1,4 +1,4 @@
-module github.com/yarlabs/hyperspace-sdk-go
+module github.com/YARlabs/hyperspace-db/sdks/go/v4
 
 go 1.25.0
 

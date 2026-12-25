@@ -13,6 +13,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::ptr::NonNull;
+use std::sync::atomic::{fence, AtomicBool, Ordering};
 
 /// Magic signature for serialized Flat Layer-0 files: "HSFL0" + version 1.
 pub const FLAT_L0_MAGIC: &[u8; 8] = b"HSFL0\x01\x00\x00";
@@ -128,6 +129,7 @@ pub struct FlatLayer0Segment {
     max_m: usize,
     vector_len: usize,
     vector_offset: usize,
+    has_in_place_updates: AtomicBool,
 }
 
 impl std::fmt::Debug for FlatLayer0Segment {
@@ -172,6 +174,7 @@ impl FlatLayer0Segment {
             max_m,
             vector_len,
             vector_offset,
+            has_in_place_updates: AtomicBool::new(false),
         }
     }
 
@@ -325,6 +328,7 @@ impl FlatLayer0Segment {
             #[cfg(feature = "persistence")]
             FlatBuffer::Mmap(_) => return false,
         };
+        self.has_in_place_updates.store(true, Ordering::Release);
         let offset = id as usize * self.stride;
         let count = neighbors.len().min(self.max_m);
         unsafe {
@@ -346,11 +350,52 @@ impl FlatLayer0Segment {
         true
     }
 
-    /// Lock-free optimistic seqlock read of a node's Layer-0 neighbors into `out`.
+    /// Returns `true` when no in-place neighbor mutations have occurred (e.g. mmap or freshly
+    /// frozen segment), allowing zero-barrier slice reads.
+    #[inline(always)]
+    #[must_use]
+    pub fn is_immutable(&self) -> bool {
+        match &self.buffer {
+            FlatBuffer::Heap(_) => !self.has_in_place_updates.load(Ordering::Acquire),
+            #[cfg(feature = "persistence")]
+            FlatBuffer::Mmap(_) => true,
+        }
+    }
+
+    /// Zero-copy neighbor slice when the segment is immutable (zero atomic barriers);
+    /// `None` if mutated in place.
+    #[inline(always)]
+    #[must_use]
+    pub fn neighbors_slice_if_immutable(&self, id: u32) -> Option<&[u32]> {
+        if !self.is_immutable() {
+            return None;
+        }
+        if id as usize >= self.node_count {
+            return Some(&[]);
+        }
+        let offset = id as usize * self.stride;
+        let slice = self.buffer.as_ref();
+        unsafe {
+            let ptr = slice.as_ptr().add(offset);
+            let header = &*(ptr as *const FlatNodeHeader);
+            let count = (header.neighbor_count as usize).min(self.max_m);
+            Some(std::slice::from_raw_parts(
+                ptr.add(std::mem::size_of::<FlatNodeHeader>()) as *const u32,
+                count,
+            ))
+        }
+    }
+
+    /// Lock-free optimistic seqlock read of a node's Layer-0 neighbors into `out`
+    /// (zero-barrier copy when the segment is immutable).
     #[inline(always)]
     pub fn read_neighbors_into(&self, id: u32, out: &mut smallvec::SmallVec<[u32; 64]>) {
         out.clear();
         if id as usize >= self.node_count {
+            return;
+        }
+        if let Some(slice) = self.neighbors_slice_if_immutable(id) {
+            out.extend_from_slice(slice);
             return;
         }
         let offset = id as usize * self.stride;
@@ -363,19 +408,18 @@ impl FlatLayer0Segment {
                 as *const std::sync::atomic::AtomicU32;
 
             loop {
-                let s1 = seq.load(std::sync::atomic::Ordering::Acquire);
+                let s1 = seq.load(Ordering::Acquire);
                 if (s1 & 1) != 0 {
                     std::hint::spin_loop();
                     continue;
                 }
-                let count = (count_atom.load(std::sync::atomic::Ordering::Acquire) as usize)
-                    .min(self.max_m);
+                let count = (count_atom.load(Ordering::Relaxed) as usize).min(self.max_m);
                 out.clear();
                 for i in 0..count {
-                    out.push((*neighbors_ptr.add(i)).load(std::sync::atomic::Ordering::Relaxed));
+                    out.push((*neighbors_ptr.add(i)).load(Ordering::Relaxed));
                 }
-                let s2 = seq.load(std::sync::atomic::Ordering::Acquire);
-                if s1 == s2 {
+                fence(Ordering::Acquire);
+                if seq.load(Ordering::Relaxed) == s1 {
                     break;
                 }
             }
@@ -476,6 +520,7 @@ impl FlatLayer0Segment {
                 max_m,
                 vector_len,
                 vector_offset,
+                has_in_place_updates: AtomicBool::new(false),
             })
         }
 
@@ -490,6 +535,7 @@ impl FlatLayer0Segment {
                 max_m,
                 vector_len,
                 vector_offset,
+                has_in_place_updates: AtomicBool::new(false),
             })
         }
     }

@@ -1,6 +1,6 @@
 services:
   hyperspace:
-    # Build from source using optimized v4.2.5 Dockerfile (includes PDK & external plugins)
+    # Build from source using optimized v4.3.0 Dockerfile (includes PDK & external plugins)
     build: .
     container_name: hyperspace-node-1
     ports:
@@ -11,15 +11,19 @@ services:
       - HS_DATA_DIR=/app/data
       - HYPERSPACE_PLUGINS_DIR=/app/plugins
       - HYPERSPACE_ENABLED_PLUGINS=embed,shield,git_ast,eco
-      - HYPERSPACE_API_KEY=I_LOVE_HYPERSPACEDB
+      # Taken from the shell or .env. Use a key of your own: openssl rand -hex 32
+      - HYPERSPACE_API_KEY=${HYPERSPACE_API_KEY:?set HYPERSPACE_API_KEY}
       - MALLOC_CONF=background_thread:true,dirty_decay_ms:60000,muzzy_decay_ms:60000
       - HS_IDLE_TIMEOUT_SEC=3600
     env_file:
       - .env
 
+    # On Linux ./data must belong to the user of the container: sudo chown -R 1001:1001 data
     volumes:
       - ./data:/app/data
     restart: always
+    # Snapshots are written on shutdown.
+    stop_grace_period: 2m
 
   # prometheus:
   #   image: prom/prometheus:latest

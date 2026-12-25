@@ -209,3 +209,31 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod audit_perf_probe {
+    /// Audit 2026-11-29 (A10): repeated small clusterings at high `d` must not pay the
+    /// O(d³) Householder QR on every call.
+    #[test]
+    #[ignore = "perf probe: run with --release --ignored --nocapture"]
+    fn perf_repeated_cluster_calls_high_dim() {
+        let (n, d, k) = (64usize, 801usize, 4usize);
+        let data: Vec<f32> = (0..n * d)
+            .map(|i| ((i * 2654435761) % 1000) as f32 / 1000.0)
+            .collect();
+        let t0 = std::time::Instant::now();
+        std::hint::black_box(super::cluster_flat_f32(&data, n, d, k));
+        println!(
+            "AUDIT_PERF cluster_flat_f32 first_call_ms={:.1}",
+            t0.elapsed().as_secs_f64() * 1e3
+        );
+        let t = std::time::Instant::now();
+        for _ in 0..5 {
+            std::hint::black_box(super::cluster_flat_f32(&data, n, d, k));
+        }
+        println!(
+            "AUDIT_PERF cluster_flat_f32 n={n} d={d} per_call_ms={:.1}",
+            t.elapsed().as_secs_f64() * 1e3 / 5.0
+        );
+    }
+}

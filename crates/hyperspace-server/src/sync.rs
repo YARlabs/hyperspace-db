@@ -44,6 +44,14 @@ impl CollectionDigest {
         }
     }
 
+    /// Digests are kept only with `HS_GOSSIP_ENABLED=true`. Without them every bucket is zero, and a
+    /// comparison would call any two collections equal.
+    pub fn untracked(count: usize, buckets: &[u64]) -> Option<&'static str> {
+        (count > 0 && buckets.iter().all(|b| *b == 0)).then_some(
+            "This server keeps no digests. Start it with HS_GOSSIP_ENABLED=true to use delta sync.",
+        )
+    }
+
     pub fn get_bucket_index(id: u32) -> usize {
         (id as usize) % SYNC_BUCKETS
     }

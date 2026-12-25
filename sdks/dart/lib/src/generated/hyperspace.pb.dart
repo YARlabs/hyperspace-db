@@ -2219,6 +2219,8 @@ class SearchTextRequest extends $pb.GeneratedMessage {
     $core.Iterable<$core.MapEntry<$core.String, $core.double>>?
         componentWeights,
     $core.int? efSearch,
+    $core.int? graphDepth,
+    $core.int? graphLimit,
   }) {
     final result = create();
     if (collection != null) result.collection = collection;
@@ -2232,6 +2234,8 @@ class SearchTextRequest extends $pb.GeneratedMessage {
     if (componentWeights != null)
       result.componentWeights.addEntries(componentWeights);
     if (efSearch != null) result.efSearch = efSearch;
+    if (graphDepth != null) result.graphDepth = graphDepth;
+    if (graphLimit != null) result.graphLimit = graphLimit;
     return result;
   }
 
@@ -2269,6 +2273,10 @@ class SearchTextRequest extends $pb.GeneratedMessage {
         valueFieldType: $pb.PbFieldType.OF,
         packageName: const $pb.PackageName('hyperspace'))
     ..aI(10, _omitFieldNames ? '' : 'efSearch', fieldType: $pb.PbFieldType.OU3)
+    ..aI(11, _omitFieldNames ? '' : 'graphDepth',
+        fieldType: $pb.PbFieldType.OU3)
+    ..aI(12, _omitFieldNames ? '' : 'graphLimit',
+        fieldType: $pb.PbFieldType.OU3)
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -2364,6 +2372,25 @@ class SearchTextRequest extends $pb.GeneratedMessage {
   $core.bool hasEfSearch() => $_has(9);
   @$pb.TagNumber(10)
   void clearEfSearch() => $_clearField(10);
+
+  /// Connected points, see SearchRequest.graph_depth.
+  @$pb.TagNumber(11)
+  $core.int get graphDepth => $_getIZ(10);
+  @$pb.TagNumber(11)
+  set graphDepth($core.int value) => $_setUnsignedInt32(10, value);
+  @$pb.TagNumber(11)
+  $core.bool hasGraphDepth() => $_has(10);
+  @$pb.TagNumber(11)
+  void clearGraphDepth() => $_clearField(11);
+
+  @$pb.TagNumber(12)
+  $core.int get graphLimit => $_getIZ(11);
+  @$pb.TagNumber(12)
+  set graphLimit($core.int value) => $_setUnsignedInt32(11, value);
+  @$pb.TagNumber(12)
+  $core.bool hasGraphLimit() => $_has(11);
+  @$pb.TagNumber(12)
+  void clearGraphLimit() => $_clearField(12);
 }
 
 class Bm25Options extends $pb.GeneratedMessage {
@@ -3185,6 +3212,8 @@ class SearchRequest extends $pb.GeneratedMessage {
     $core.bool? useWave,
     $core.Iterable<$core.double>? vectorF32,
     $core.int? efSearch,
+    $core.int? graphDepth,
+    $core.int? graphLimit,
   }) {
     final result = create();
     if (collection != null) result.collection = collection;
@@ -3203,6 +3232,8 @@ class SearchRequest extends $pb.GeneratedMessage {
     if (useWave != null) result.useWave = useWave;
     if (vectorF32 != null) result.vectorF32.addAll(vectorF32);
     if (efSearch != null) result.efSearch = efSearch;
+    if (graphDepth != null) result.graphDepth = graphDepth;
+    if (graphLimit != null) result.graphLimit = graphLimit;
     return result;
   }
 
@@ -3247,6 +3278,10 @@ class SearchRequest extends $pb.GeneratedMessage {
     ..p<$core.double>(
         14, _omitFieldNames ? '' : 'vectorF32', $pb.PbFieldType.KF)
     ..aI(15, _omitFieldNames ? '' : 'efSearch', fieldType: $pb.PbFieldType.OU3)
+    ..aI(16, _omitFieldNames ? '' : 'graphDepth',
+        fieldType: $pb.PbFieldType.OU3)
+    ..aI(17, _omitFieldNames ? '' : 'graphLimit',
+        fieldType: $pb.PbFieldType.OU3)
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -3380,6 +3415,27 @@ class SearchRequest extends $pb.GeneratedMessage {
   $core.bool hasEfSearch() => $_has(14);
   @$pb.TagNumber(15)
   void clearEfSearch() => $_clearField(15);
+
+  /// Also return the points that the user's edges connect to the hits within this many steps
+  /// (at most 5). They follow the top_k hits, nearest first, and pass the same filters.
+  @$pb.TagNumber(16)
+  $core.int get graphDepth => $_getIZ(15);
+  @$pb.TagNumber(16)
+  set graphDepth($core.int value) => $_setUnsignedInt32(15, value);
+  @$pb.TagNumber(16)
+  $core.bool hasGraphDepth() => $_has(15);
+  @$pb.TagNumber(16)
+  void clearGraphDepth() => $_clearField(16);
+
+  /// At most this many connected points (default 50, at most 1000).
+  @$pb.TagNumber(17)
+  $core.int get graphLimit => $_getIZ(16);
+  @$pb.TagNumber(17)
+  set graphLimit($core.int value) => $_setUnsignedInt32(16, value);
+  @$pb.TagNumber(17)
+  $core.bool hasGraphLimit() => $_has(16);
+  @$pb.TagNumber(17)
+  void clearGraphLimit() => $_clearField(17);
 }
 
 enum Filter_Condition {

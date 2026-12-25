@@ -253,7 +253,7 @@ std::vector<double> HyperspaceClient::Vectorize(const std::string& text, const s
     return output;
 }
 
-std::vector<SearchResultRec> HyperspaceClient::Search(const std::vector<double>& vector, int top_k, const std::string& collection, const std::string& hybrid_query, float hybrid_alpha, const Bm25Params* bm25, uint32_t mrl_dimension, bool use_wasserstein, bool include_payload, const std::unordered_map<std::string, float>& component_weights, bool use_wave, const std::optional<float>& restart_factor, uint32_t ef_search) {
+std::vector<SearchResultRec> HyperspaceClient::Search(const std::vector<double>& vector, int top_k, const std::string& collection, const std::string& hybrid_query, float hybrid_alpha, const Bm25Params* bm25, uint32_t mrl_dimension, bool use_wasserstein, bool include_payload, const std::unordered_map<std::string, float>& component_weights, bool use_wave, const std::optional<float>& restart_factor, uint32_t ef_search, uint32_t graph_depth, uint32_t graph_limit) {
     std::string metric = "l2";
     {
         auto it = collection_metrics_.find(collection);
@@ -293,6 +293,9 @@ std::vector<SearchResultRec> HyperspaceClient::Search(const std::vector<double>&
     AddWireVector(&request, final_vector);
     // Per-request HNSW beam width (server >= 4.2.5); 0 = collection default.
     if (ef_search > 0) request.set_ef_search(ef_search);
+    // Also return the points that edges connect to the hits; 0 = off.
+    if (graph_depth > 0) request.set_graph_depth(graph_depth);
+    if (graph_limit > 0) request.set_graph_limit(graph_limit);
     if (!hybrid_query.empty()) request.set_hybrid_query(hybrid_query);
     if (hybrid_alpha != 0.0f) request.set_hybrid_alpha(hybrid_alpha);
     if (bm25) {

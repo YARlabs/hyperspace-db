@@ -1,4 +1,6 @@
-import { useQuery } from "@tanstack/react-query"
+import { ask, notify } from "@/lib/dialogs"
+import { errorText } from "@/lib/api"
+import { useQueries, useQuery } from "@tanstack/react-query"
 import { fetchStatus, getCacheStats, fetchMetrics, fetchCollections, triggerVacuum, fetchEcoMetrics, fetchEsgReportBlob } from "@/lib/api"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card"
@@ -7,7 +9,7 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { useState } from "react"
 import { Badge } from "@/components/ui/badge"
-import { cn } from "@/lib/utils"
+import { cn, formatBytes } from "@/lib/utils"
 
 export function OverviewPage() {
     const { data: status, isLoading: sLoading } = useQuery({
@@ -46,7 +48,7 @@ export function OverviewPage() {
                 <div>
                     <h1 className="text-3xl font-bold tracking-tight">System Overview</h1>
                     <p className="text-xs text-muted-foreground mt-0.5">
-                        Spatial AI &amp; Native Vector-Graph (KAG) Engine v4.1.0
+                        Vectors, graph and resources of this server
                     </p>
                 </div>
                 <div className="flex items-center gap-2 text-sm text-muted-foreground">
@@ -55,18 +57,17 @@ export function OverviewPage() {
                 </div>
             </div>
 
-            <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-6">
+            <div className="grid gap-4 sm:grid-cols-2 md:grid-cols-3 2xl:grid-cols-6">
                 <StatCard title="Total Vectors" value={metrics?.total_vectors?.toLocaleString() || "0"} icon={Database} desc="Across all collections" />
                 <StatCard
                     title="KAG Graph Edges"
                     value={(metrics?.total_graph_edges ?? 0).toLocaleString()}
                     icon={Network}
-                    desc="5.08 µs CSR Reachability"
-                    badge="v4.1"
+                    desc="Edges between points"
                 />
                 <StatCard
                     title="RAM Usage"
-                    value={`${metrics?.ram_usage_mb || 0} MB`}
+                    value={metrics?.ram_usage_mb == null ? "–" : `${metrics.ram_usage_mb} MB`}
                     icon={HardDrive}
                     desc={status?.config?.max_ram_gb && status.config.max_ram_gb !== "0"
                         ? `${((metrics?.ram_usage_mb / (parseInt(status.config.max_ram_gb) * 1024)) * 100).toFixed(1)}% of ceiling`
@@ -74,7 +75,7 @@ export function OverviewPage() {
                 />
                 <StatCard title="Disk Usage" value={formatDiskSize(metrics?.disk_usage_mb || 0)} icon={FolderOpen} desc="Data directory size" />
                 <StatCard title="Collections" value={metrics?.total_collections || 0} icon={Server} desc="Active indices" />
-                <StatCard title="CPU Load" value={`${metrics?.cpu_usage_percent || 0}%`} icon={Zap} desc="System Load (Est.)" />
+                <StatCard title="CPU Load" value={metrics?.cpu_usage_percent == null ? "–" : `${metrics.cpu_usage_percent}%`} icon={Zap} desc="System Load (Est.)" />
             </div>
 
             {/* Hot Cache Summary — spans full width */}
@@ -141,11 +142,11 @@ export function OverviewPage() {
                         <div className="space-y-4">
                             <div className="flex items-center justify-between">
                                 <span className="text-sm font-medium">Memory Management</span>
-                                <Button variant="outline" size="sm" onClick={() => {
-                                    if (window.confirm("Trigger manual memory vacuum? This may cause temporary latency.")) {
+                                <Button variant="outline" size="sm" onClick={async () => {
+                                    if (await ask("Release memory", "Returns unused memory to the operating system. Requests may be slower for a moment.")) {
                                         triggerVacuum()
-                                            .then(() => alert("Memory cleanup triggered!"))
-                                            .catch(e => alert("Failed: " + e.message))
+                                            .then(() => notify("Memory cleanup triggered!"))
+                                            .catch(e => notify("Failed: " + errorText(e)))
                                     }
                                 }}>
                                     Reset Memory
@@ -165,15 +166,14 @@ export function OverviewPage() {
 
 function HotCacheSummary({ collectionNames }: { collectionNames: string[] }) {
     // Fetch stats for all collections in parallel
-    const queries = collectionNames.map(name =>
-        // eslint-disable-next-line react-hooks/rules-of-hooks
-        useQuery({
+    const queries = useQueries({
+        queries: collectionNames.map(name => ({
             queryKey: ['cache-stats', name],
             queryFn: () => getCacheStats(name),
-            refetchInterval: 10000,
+            refetchInterval: (q: { state: { error: unknown } }) => q.state.error ? false : 10000,
             retry: false,
-        })
-    )
+        })),
+    })
 
     const allStats = queries.map(q => q.data).filter(Boolean)
 
@@ -201,13 +201,6 @@ function HotCacheSummary({ collectionNames }: { collectionNames: string[] }) {
     const avgL2HitRate = allStats.length
         ? allStats.reduce((s, d) => s + (d.l2_hit_rate ?? 0), 0) / allStats.length
         : 0
-
-    const formatBytes = (b: number) => {
-        if (b >= 1024 ** 3) return `${(b / 1024 ** 3).toFixed(1)} GB`
-        if (b >= 1024 ** 2) return `${(b / 1024 ** 2).toFixed(0)} MB`
-        if (b >= 1024) return `${(b / 1024).toFixed(0)} KB`
-        return `${b} B`
-    }
 
     const hitRateColor = (r: number) =>
         r >= 0.8 ? "text-emerald-400" : r >= 0.5 ? "text-amber-400" : "text-red-400"
@@ -341,7 +334,7 @@ function IngestionStatusCard({ metrics }: any) {
                             Ingestion &amp; KAG Graph Pipeline
                         </CardTitle>
                         <Badge variant="secondary" className="bg-purple-900/50 text-purple-300 text-[10px] font-mono border-purple-500/30">
-                            v4.1.0 Real-Time
+                            Live
                         </Badge>
                     </div>
                     <CardDescription className="text-xs">WriteBuffer, In-Memory CSR Graph &amp; Indexer</CardDescription>
@@ -377,9 +370,6 @@ function IngestionStatusCard({ metrics }: any) {
                             <span className="font-mono font-bold text-sm text-emerald-400">
                                 {(currentMetrics?.total_write_buffer ?? 0).toLocaleString()}
                             </span>
-                            <Badge variant="outline" className="text-[9px] py-0 px-1 border-emerald-500/30 text-emerald-300 font-mono">
-                                AVX2/NEON Scan
-                            </Badge>
                         </div>
                     </div>
 
@@ -405,9 +395,6 @@ function IngestionStatusCard({ metrics }: any) {
                             <span className="font-mono font-bold text-sm text-purple-400">
                                 {(currentMetrics?.total_graph_edges ?? 0).toLocaleString()}
                             </span>
-                            <Badge variant="outline" className="text-[9px] py-0 px-1 border-purple-500/30 text-purple-300 font-mono">
-                                5.08 µs Reachability
-                            </Badge>
                         </div>
                     </div>
 
@@ -427,7 +414,7 @@ function IngestionStatusCard({ metrics }: any) {
                             <span className="text-xs text-muted-foreground">RAM / Disk Usage</span>
                         </div>
                         <span className="font-mono text-xs">
-                            {currentMetrics?.ram_usage_mb || 0} MB RAM / {currentMetrics?.disk_usage_mb >= 1024
+                            {currentMetrics?.ram_usage_mb ?? "–"} MB RAM / {currentMetrics?.disk_usage_mb >= 1024
                                 ? `${(currentMetrics.disk_usage_mb / 1024).toFixed(2)} GB`
                                 : `${currentMetrics?.disk_usage_mb || 0} MB`}
                         </span>
@@ -461,7 +448,7 @@ function StatCard({ title, value, icon: Icon, desc, badge }: any) {
 }
 
 function OverviewSkeleton() {
-    return <div className="space-y-6"><Skeleton className="h-10 w-48" /><div className="grid gap-4 md:grid-cols-2 lg:grid-cols-6"><Skeleton className="h-32" /><Skeleton className="h-32" /><Skeleton className="h-32" /><Skeleton className="h-32" /><Skeleton className="h-32" /><Skeleton className="h-32" /></div></div>
+    return <div className="space-y-6"><Skeleton className="h-10 w-48" /><div className="grid gap-4 sm:grid-cols-2 md:grid-cols-3 2xl:grid-cols-6"><Skeleton className="h-32" /><Skeleton className="h-32" /><Skeleton className="h-32" /><Skeleton className="h-32" /><Skeleton className="h-32" /><Skeleton className="h-32" /></div></div>
 }
 
 function formatCarbonMass(kg: number): string {
@@ -523,7 +510,7 @@ function EsgCarbonCard() {
     const { data: ecoData } = useQuery({
         queryKey: ['eco-metrics', range],
         queryFn: () => fetchEcoMetrics(range),
-        refetchInterval: 30000,
+        refetchInterval: q => q.state.error ? false : 30000,
         retry: false
     })
 
@@ -546,7 +533,7 @@ function EsgCarbonCard() {
                 window.URL.revokeObjectURL(url)
                 document.body.removeChild(a)
             })
-            .catch(err => alert("Failed to generate ESG report: " + err.message))
+            .catch(err => notify("Failed to generate ESG report: " + errorText(err)))
     }
 
     return (

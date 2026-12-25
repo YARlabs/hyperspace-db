@@ -199,9 +199,14 @@ impl MultiVectorizer {
                         .unwrap_or_else(|_| "128".to_string())
                         .parse()
                         .unwrap_or(128);
-                    if let Ok(v) = OnnxVectorizer::new(&m, &t, dim, metric, &metric_upper) {
-                        multi.add(metric_name, Arc::new(v));
+                    match OnnxVectorizer::new(&m, &t, dim, metric, &metric_upper) {
+                        Ok(v) => multi.add(metric_name, Arc::new(v)),
+                        Err(e) => tracing::error!("[{metric_upper}] Cannot load {m}: {e}"),
                     }
+                } else {
+                    tracing::error!(
+                        "[{metric_upper}] The provider `local` needs HS_EMBED_{metric_upper}_MODEL_PATH and HS_EMBED_{metric_upper}_TOKENIZER_PATH"
+                    );
                 }
             } else if provider_str == "huggingface" || provider_str == "hf" {
                 let hf_model_id = std::env::var(format!("HS_EMBED_{metric_upper}_HF_MODEL_ID"))
@@ -218,7 +223,7 @@ impl MultiVectorizer {
                         .unwrap_or_else(|_| "128".to_string())
                         .parse()
                         .unwrap_or(128);
-                    if let Ok(v) = OnnxVectorizer::new_from_hf(
+                    match OnnxVectorizer::new_from_hf(
                         &model_id,
                         hf_token.as_deref(),
                         dim,
@@ -226,8 +231,13 @@ impl MultiVectorizer {
                         &metric_upper,
                         hf_filename,
                     ) {
-                        multi.add(metric_name, Arc::new(v));
+                        Ok(v) => multi.add(metric_name, Arc::new(v)),
+                        Err(e) => tracing::error!("[{metric_upper}] Cannot load {model_id}: {e}"),
                     }
+                } else {
+                    tracing::error!(
+                        "[{metric_upper}] The provider `huggingface` needs HS_EMBED_{metric_upper}_HF_MODEL_ID"
+                    );
                 }
             } else if let Ok(provider) = ApiProvider::from_str(&provider_str) {
                 let api_key = std::env::var(format!("HS_EMBED_{metric_upper}_API_KEY"))
@@ -244,12 +254,21 @@ impl MultiVectorizer {
                     metric_name,
                     Arc::new(RemoteVectorizer::new(provider, api_key, model, base_url)),
                 );
+            } else {
+                tracing::error!("[{metric_upper}] Unknown embedding provider `{provider_str}`");
             }
         }
 
         if multi.models.is_empty() {
+            tracing::warn!(
+                "HYPERSPACE_EMBED=true, but no embedding model is configured or could be loaded"
+            );
             None
         } else {
+            tracing::info!(
+                "Embedding models active for: {}",
+                multi.models.keys().cloned().collect::<Vec<_>>().join(", ")
+            );
             Some(Arc::new(multi))
         }
     }
@@ -400,13 +419,13 @@ impl OnnxVectorizer {
 
         let is_cached = model_onnx_path.exists() && tokenizer_path_cached.exists();
         if is_cached {
-            eprintln!(
+            tracing::warn!(
                 "✅ Using cached model: {} ({})",
                 model_id,
                 model_path_cached.display()
             );
         } else {
-            eprintln!(
+            tracing::warn!(
                 "📥 Loading model from HF Hub: {} → {}",
                 model_id,
                 model_path_cached.display()
@@ -414,14 +433,14 @@ impl OnnxVectorizer {
         }
 
         let api = builder.build().map_err(|e| {
-            eprintln!("❌ HF API error for {model_id}: {e}");
+            tracing::warn!("❌ HF API error for {model_id}: {e}");
             anyhow!("HF API error: {e}")
         })?;
         let repo: ApiRepo = api.model(model_id.to_string());
 
         let filename = model_file.unwrap_or_else(|| "model.onnx".to_string());
         let model_path = repo.get(&filename).map_err(|e| {
-            eprintln!("❌ Failed to download {filename} for {model_id}: {e}");
+            tracing::warn!("❌ Failed to download {filename} for {model_id}: {e}");
             anyhow!("Failed to download {filename}: {e}")
         })?;
 
@@ -430,7 +449,7 @@ impl OnnxVectorizer {
             let _ = repo.get(&data_filename);
         }
         let tokenizer_path = repo.get("tokenizer.json").map_err(|e| {
-            eprintln!("❌ Failed to download tokenizer.json for {model_id}: {e}");
+            tracing::warn!("❌ Failed to download tokenizer.json for {model_id}: {e}");
             anyhow!("Failed to download tokenizer.json: {e}")
         })?;
 
@@ -440,13 +459,13 @@ impl OnnxVectorizer {
                 .ok_or_else(|| anyhow!("Invalid tokenizer path"))?,
         )
         .map_err(|e| {
-            eprintln!("❌ Failed to parse tokenizer.json for {model_id}: {e}");
+            tracing::warn!("❌ Failed to parse tokenizer.json for {model_id}: {e}");
             anyhow!("Failed to load tokenizer: {e}")
         })?;
 
         let session = Session::builder()
             .map_err(|e| {
-                eprintln!("❌ Ort session builder failed: {e}");
+                tracing::warn!("❌ Ort session builder failed: {e}");
                 anyhow!("Ort session builder failed: {e}")
             })?
             .with_optimization_level(GraphOptimizationLevel::Level3)
@@ -459,7 +478,7 @@ impl OnnxVectorizer {
                     .ok_or_else(|| anyhow!("Invalid model path"))?,
             )
             .map_err(|e| {
-                eprintln!(
+                tracing::warn!(
                     "❌ Ort session commit failed for {model_id} path {}: {e}",
                     model_path.display()
                 );
@@ -478,7 +497,9 @@ impl OnnxVectorizer {
             },
         );
 
-        eprintln!("🚀 Model activated: {model_id} ({dimension}d, {chunk_info}, metric={metric:?})");
+        tracing::warn!(
+            "🚀 Model activated: {model_id} ({dimension}d, {chunk_info}, metric={metric:?})"
+        );
 
         Ok(Self {
             tokenizer,
@@ -1542,7 +1563,7 @@ impl HsPlugin for HsEmbedPlugin {
     fn manifest(&self) -> PluginManifest {
         PluginManifest {
             name: "embed".to_string(),
-            version: "4.2.0".to_string(),
+            version: crate::PDK_VERSION.to_string(),
             author: "HyperspaceDB Core Team".to_string(),
             description: "Unified in-engine Markdown/text chunker, ONNX/HF/Remote model driver, multi-manifold vectorizer, and automatic KAG chunk graph linker.".to_string(),
             runtime: "native-rust".to_string(),

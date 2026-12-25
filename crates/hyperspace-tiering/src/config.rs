@@ -19,9 +19,9 @@ pub struct TieringConfig {
     pub secret_key: Option<String>,
     /// Object key prefix inside the bucket (e.g. "v1/chunks")
     pub prefix: String,
-    /// Local cache size limit in GB
-    pub max_local_cache_gb: u64,
-    /// Max retries for transient S3 errors
+    /// Bytes of uploaded chunks to keep on the local disk, for the whole server
+    pub max_local_bytes: u64,
+    /// Attempts for a download, and for an upload before it pauses
     pub max_retries: u32,
     /// Parallel upload/download slots
     pub upload_concurrency: usize,
@@ -45,10 +45,11 @@ impl TieringConfig {
             access_key: std::env::var("HS_S3_ACCESS_KEY").ok(),
             secret_key: std::env::var("HS_S3_SECRET_KEY").ok(),
             prefix: std::env::var("HS_S3_PREFIX").unwrap_or_else(|_| "v1/chunks".to_string()),
-            max_local_cache_gb: std::env::var("HS_MAX_LOCAL_CACHE_GB")
+            max_local_bytes: std::env::var("HS_MAX_LOCAL_CACHE_GB")
                 .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(10),
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .filter(|gb| gb.is_finite() && *gb >= 0.0)
+                .map_or(10 << 30, |gb| (gb * f64::from(1 << 30)) as u64),
             max_retries: std::env::var("HS_S3_MAX_RETRIES")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -98,7 +99,7 @@ mod tests {
             access_key: None,
             secret_key: None,
             prefix: "v1/chunks".to_string(),
-            max_local_cache_gb: 10,
+            max_local_bytes: 10,
             max_retries: 3,
             upload_concurrency: 4,
             data_dir: PathBuf::from("/data"),
@@ -116,7 +117,7 @@ mod tests {
             access_key: None,
             secret_key: None,
             prefix: String::new(),
-            max_local_cache_gb: 10,
+            max_local_bytes: 10,
             max_retries: 3,
             upload_concurrency: 4,
             data_dir: PathBuf::from("/data"),

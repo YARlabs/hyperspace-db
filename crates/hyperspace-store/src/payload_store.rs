@@ -3,7 +3,7 @@
 //! **Architecture Contract:**
 //! - **RAM Layer:** ONLY the `PayloadIndex` lives in RAM — 16 bytes per vector slot.
 //! - **Disk Layer:** All payload bytes are stored in an append-only `payloads.hyp` file,
-//!   zstd-compressed to minimize `NVMe` I/O. Reads happen via `FileExt::read_exact_at`
+//!   zstd-compressed to minimize `NVMe` I/O. Reads happen via `pos_io::read_exact_at`
 //!   (positional, no seek lock) wrapped inside `tokio::task::spawn_blocking`.
 //!
 //! **Invariants enforced:**
@@ -15,13 +15,13 @@
 
 #![allow(clippy::cast_possible_truncation)]
 
+use crate::pos_io::read_exact_at;
 use crate::uring_io::{read_batch_at, ReadRequest};
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Cursor, Seek, SeekFrom, Write};
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -139,7 +139,7 @@ type PayloadIndex = ShardedPayloadIndex;
 /// Thread-safe. `fetch` is async-compatible via `spawn_blocking`.
 pub struct PayloadStore {
     /// The append-only blob file handle — protected by a `Mutex` because we
-    /// call `seek` before each write (append). Reads use `FileExt::read_exact_at`
+    /// call `seek` before each write (append). Reads use `pos_io::read_exact_at`
     /// which is positional and needs no mutex.
     writer: Mutex<BufWriter<File>>,
     /// Separate read-only handle for positional reads — avoids lock contention
@@ -199,7 +199,7 @@ impl PayloadStore {
         } else {
             // Verify magic
             let mut magic = [0u8; 8];
-            read_file.read_exact_at(&mut magic, 0)?;
+            read_exact_at(&read_file, &mut magic, 0)?;
             if &magic != PAYLOAD_FILE_MAGIC {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -209,6 +209,19 @@ impl PayloadStore {
             writer.seek(SeekFrom::End(0))?;
             file_len
         };
+
+        // A crash can cut the last index record short. Drop the fragment, or every record
+        // appended after it would be read shifted.
+        if let Ok(meta) = std::fs::metadata(&index_path) {
+            let torn = meta.len() % INDEX_RECORD_BYTES;
+            if torn != 0 {
+                tracing::warn!("⚠️ payload_index.hyp: dropping a torn record of {torn} bytes");
+                OpenOptions::new()
+                    .write(true)
+                    .open(&index_path)?
+                    .set_len(meta.len() - torn)?;
+            }
+        }
 
         // ── Load or build the in-RAM index ────────────────────────────────────
         let index = if index_path.exists() {
@@ -384,7 +397,7 @@ impl PayloadStore {
         // Header is 8 bytes (compressed_len u32 + uncompressed_len u32)
         let data_offset = slot.offset + 8;
         let mut compressed = vec![0u8; slot.compressed_len as usize];
-        self.reader.read_exact_at(&mut compressed, data_offset)?;
+        read_exact_at(&self.reader, &mut compressed, data_offset)?;
 
         // 3. Decompress using reusable bulk decompressor or decode_all fallback
         let uncomp_len = slot.uncompressed_len as usize;
@@ -510,9 +523,7 @@ impl PayloadStore {
         // Read the compressed bytes directly (no decompression — save CPU)
         let data_offset = slot.offset + 8;
         let mut compressed = vec![0u8; slot.compressed_len as usize];
-        old_store
-            .reader
-            .read_exact_at(&mut compressed, data_offset)?;
+        read_exact_at(&old_store.reader, &mut compressed, data_offset)?;
 
         // Append the raw compressed bytes to the new file
         let entry_offset = {
@@ -553,6 +564,18 @@ impl PayloadStore {
         self.writer.lock().flush()?;
         self.index_writer.lock().flush()?;
         Ok(())
+    }
+
+    /// Flushes and fsyncs blobs first, then the index that points at them.
+    pub fn sync(&self) -> io::Result<()> {
+        {
+            let mut w = self.writer.lock();
+            w.flush()?;
+            w.get_ref().sync_data()?;
+        }
+        let mut w = self.index_writer.lock();
+        w.flush()?;
+        w.get_ref().sync_data()
     }
 
     /// Returns the on-disk size of the payload blob file in bytes.
@@ -600,6 +623,9 @@ impl PayloadStore {
 }
 
 // ─── Constants ────────────────────────────────────────────────────────────────
+/// id (4) + valid (1) + offset (8) + compressed length (4) + raw length (4).
+const INDEX_RECORD_BYTES: u64 = 21;
+
 /// Default zstd compression level. Level 3 = fast compression, ~60% ratio for JSON.
 pub const DEFAULT_ZSTD_LEVEL: i32 = 3;
 
@@ -610,6 +636,32 @@ mod tests {
 
     fn open_store(dir: &TempDir) -> Arc<PayloadStore> {
         Arc::new(PayloadStore::open(dir.path(), DEFAULT_ZSTD_LEVEL).expect("open store"))
+    }
+
+    #[test]
+    fn torn_index_record_is_dropped() {
+        let dir = TempDir::new().unwrap();
+        {
+            let s = open_store(&dir);
+            s.insert(1, b"one").unwrap();
+            s.insert(2, b"two").unwrap();
+        }
+        let path = dir.path().join("payload_index.hyp");
+        let len = std::fs::metadata(&path).unwrap().len();
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(len - 5)
+            .unwrap();
+        {
+            let s = open_store(&dir);
+            assert_eq!(s.fetch_blocking(1).unwrap().unwrap(), b"one");
+            assert!(s.fetch_blocking(2).unwrap().is_none());
+            s.insert(3, b"three").unwrap();
+        }
+        let s = open_store(&dir);
+        assert_eq!(s.fetch_blocking(3).unwrap().unwrap(), b"three");
     }
 
     // ── Test 1: Round-trip accuracy ───────────────────────────────────────────

@@ -145,6 +145,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             component_weights: std::collections::HashMap::new(),
             use_wave: false,
             ef_search: None,
+            ..Default::default()
         };
         client.search(req).await?;
     }

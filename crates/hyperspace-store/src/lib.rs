@@ -16,7 +16,13 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub mod direct_io;
 #[cfg(not(target_arch = "wasm32"))]
-pub use direct_io::{AlignedBuffer, DirectFile, DirectVectorStore, DIRECT_IO_ALIGNMENT};
+pub use direct_io::{
+    available_ram_bytes, cgroup_memory_limit, AlignedBuffer, DirectFile, DirectVectorStore,
+    DIRECT_IO_ALIGNMENT,
+};
+
+#[cfg(not(target_arch = "wasm32"))]
+mod pos_io;
 
 // Batched positional reads (io_uring on Linux with the `io-uring` feature, pread elsewhere).
 #[cfg(not(target_arch = "wasm32"))]

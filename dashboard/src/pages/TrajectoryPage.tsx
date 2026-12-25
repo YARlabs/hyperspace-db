@@ -1,10 +1,9 @@
 import { useEffect, useState, useRef } from "react"
+import { useQuery } from "@tanstack/react-query"
 import { 
     Activity,
     Clock, 
     Maximize2, 
-    Play, 
-    Square,
     Waves,
     Terminal,
     ArrowRight,
@@ -16,7 +15,7 @@ import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Badge } from "@/components/ui/badge"
 import { ScrollArea } from "@/components/ui/scroll-area"
-import { fetchTrajectoryHistory, fetchAgentRuns, fetchAgentRunById, fetchCollections } from "@/lib/api"
+import { fetchAgentRuns, fetchAgentRunById, fetchCollections } from "@/lib/api"
 
 interface TrajectoryPoint {
     id: string;
@@ -24,17 +23,6 @@ interface TrajectoryPoint {
     y: number;
     timestamp: number;
     metadata: any;
-    resonance?: number;
-}
-
-interface Ripple {
-    id: string;
-    x: number;
-    y: number;
-    radius: number;
-    opacity: number;
-    createdAt: number;
-    resonance?: number;
 }
 
 interface RunStep {
@@ -56,56 +44,23 @@ interface AgentRun {
     trust_score: number;
 }
 
+function looksHyperbolic(metric = "", name = ""): boolean {
+    return ["lorentz", "poincare", "hybrid"].includes(metric.toLowerCase()) || /cognitive|memory/i.test(name);
+}
+
 export function TrajectoryPage() {
-    const [collections, setCollections] = useState<any[]>([]);
-    const [selectedCollection, setSelectedCollection] = useState<string>("");
+    const { data: found } = useQuery({ queryKey: ["collections"], queryFn: fetchCollections });
+    const collections: any[] = found ?? [];
+    const [chosen, setSelectedCollection] = useState<string>("");
+    const selectedCollection: string = chosen || (collections.find(c => looksHyperbolic(c.metric, c.name)) ?? collections[0])?.name || "";
     const [allPoints, setAllPoints] = useState<TrajectoryPoint[]>([]);
-    const [_ripples, setRipples] = useState<Ripple[]>([]);
     const [visiblePointsCount, setVisiblePointsCount] = useState(0);
-    const [isStreaming, setIsStreaming] = useState(false);
-    const [runs, setRuns] = useState<AgentRun[]>([]);
+    const { data: runs = [], refetch: reloadRuns } = useQuery<AgentRun[]>({ queryKey: ["agent-runs"], queryFn: fetchAgentRuns });
     const [selectedRun, setSelectedRun] = useState<AgentRun | null>(null);
     
     const canvasRef = useRef<HTMLCanvasElement>(null);
-    const eventSourceRef = useRef<EventSource | null>(null);
-
-    useEffect(() => {
-        loadCollections();
-        loadRuns();
-        fetchHistory();
-    }, []);
-
-    const loadCollections = async () => {
-        try {
-            const data = await fetchCollections();
-            const normalized = Array.isArray(data) ? data.map(c => typeof c === 'string' ? { name: c, metric: 'cosine' } : c) : [];
-            setCollections(normalized);
-            const hyperbolicCol = normalized.find(c => {
-                const m = (c.metric || '').toLowerCase();
-                const n = (c.name || '').toLowerCase();
-                return m === 'lorentz' || m === 'poincare' || m === 'hybrid' || n.includes('cognitive') || n.includes('memory');
-            });
-            if (hyperbolicCol) {
-                setSelectedCollection(hyperbolicCol.name);
-            } else if (normalized.length > 0) {
-                setSelectedCollection(normalized[0].name);
-            }
-        } catch (err) {
-            console.error("Failed to load collections", err);
-        }
-    };
-
-    const loadRuns = async () => {
-        try {
-            const data = await fetchAgentRuns();
-            setRuns(data);
-        } catch (err) {
-            console.error("Failed to load agent runs", err);
-        }
-    };
 
     const selectRun = async (sessionId: string) => {
-        setIsStreaming(false);
         try {
             const run = await fetchAgentRunById(sessionId);
             setSelectedRun(run);
@@ -126,76 +81,10 @@ export function TrajectoryPage() {
         }
     };
 
-    const fetchHistory = async () => {
-        try {
-            const data = await fetchTrajectoryHistory();
-            const history = data.map((msg: any) => ({
-                id: msg.id || Math.random().toString(),
-                x: msg.x || (Math.random() * 2 - 1),
-                y: msg.y || (Math.random() * 2 - 1),
-                timestamp: Date.now(),
-                metadata: msg.metadata || {}
-            }));
-            setAllPoints(history);
-            setVisiblePointsCount(history.length);
-            setSelectedRun(null);
-        } catch (err) {
-            console.error("Failed to fetch history", err);
-        }
-    };
-
-    useEffect(() => {
-        if (isStreaming) {
-            startStreaming();
-        } else {
-            stopStreaming();
-        }
-        return () => stopStreaming();
-    }, [isStreaming]);
-
-    const startStreaming = () => {
-        setSelectedRun(null);
-        const es = new EventSource("/api/admin/trajectory/stream");
-        es.onmessage = (event) => {
-            const msg = JSON.parse(event.data);
-            const newPoint: TrajectoryPoint = {
-                id: msg.id || Math.random().toString(),
-                x: msg.x || (Math.random() * 2 - 1),
-                y: msg.y || (Math.random() * 2 - 1),
-                timestamp: Date.now(),
-                metadata: msg.metadata || {},
-                resonance: msg.metadata?.resonance || (Math.random() * 0.5)
-            };
-
-            setRipples(prev => [...prev, {
-                id: Math.random().toString(),
-                x: newPoint.x,
-                y: newPoint.y,
-                radius: 0,
-                opacity: 0.8,
-                createdAt: Date.now(),
-                resonance: newPoint.resonance
-            }]);
-
-            setAllPoints(prev => {
-                const updated = [...prev.slice(-1000), newPoint];
-                if (visiblePointsCount === prev.length) {
-                    setVisiblePointsCount(updated.length);
-                }
-                return updated;
-            });
-        };
-        eventSourceRef.current = es;
-    };
-
-    const stopStreaming = () => {
-        if (eventSourceRef.current) {
-            eventSourceRef.current.close();
-            eventSourceRef.current = null;
-        }
-    };
-
     const visiblePoints = allPoints.slice(0, visiblePointsCount);
+
+    const activeMetric = collections.find(c => c.name === selectedCollection)?.metric;
+    const isHyperbolic = looksHyperbolic(activeMetric, selectedCollection);
 
     // Rendering logic for Poincaré Disk
     useEffect(() => {
@@ -268,66 +157,11 @@ export function TrajectoryPage() {
                 ctx.fill();
                 ctx.shadowBlur = 0;
             }
-
-            // Draw Ripples (Wave Diffusion)
-            const now = Date.now();
-            setRipples(prev => {
-                const stillActive = prev.filter(r => now - r.createdAt < 2000);
-                stillActive.forEach(r => {
-                    const elapsed = now - r.createdAt;
-                    const rippleRadius = (elapsed / 2000) * radius * 0.5;
-                    const rippleOpacity = Math.max(0, 0.6 * (1 - elapsed / 2000));
-                    
-                    ctx.beginPath();
-                    ctx.arc(
-                        centerX + r.x * radius,
-                        centerY + r.y * radius,
-                        rippleRadius,
-                        0, Math.PI * 2
-                    );
-                    ctx.strokeStyle = `rgba(0, 243, 255, ${rippleOpacity})`;
-                    ctx.lineWidth = 1;
-                    ctx.stroke();
-
-                    // Inner resonant ring
-                    ctx.beginPath();
-                    ctx.arc(
-                        centerX + r.x * radius,
-                        centerY + r.y * radius,
-                        rippleRadius * 0.7,
-                        0, Math.PI * 2
-                    );
-                    ctx.strokeStyle = `rgba(112, 0, 255, ${rippleOpacity * 0.5})`;
-                    ctx.stroke();
-
-                    if (r.resonance && r.resonance > 0.6) {
-                        ctx.beginPath();
-                        ctx.arc(
-                            centerX + r.x * radius,
-                            centerY + r.y * radius,
-                            rippleRadius * (1.0 + r.resonance * 0.5),
-                            0, Math.PI * 2
-                        );
-                        ctx.strokeStyle = `rgba(255, 255, 0, ${rippleOpacity * r.resonance})`;
-                        ctx.setLineDash([5, 5]);
-                        ctx.stroke();
-                        ctx.setLineDash([]);
-                    }
-                });
-                return stillActive;
-            });
-
-            requestAnimationFrame(render);
         };
 
-        const animId = requestAnimationFrame(render);
-        return () => cancelAnimationFrame(animId);
-    }, [visiblePoints, selectedCollection, collections]);
+        render();
+    }, [visiblePoints, isHyperbolic]);
 
-    const activeColObj = collections.find(c => c.name === selectedCollection);
-    const activeMetric = (activeColObj?.metric || '').toLowerCase();
-    const isHyperbolic = activeMetric === 'lorentz' || activeMetric === 'poincare' || activeMetric === 'hybrid' ||
-        (selectedCollection.toLowerCase().includes('cognitive')) || (selectedCollection.toLowerCase().includes('memory'));
 
     return (
         <div className="space-y-6 animate-in fade-in duration-700 pb-20">
@@ -376,29 +210,18 @@ export function TrajectoryPage() {
                             )}
                         </h1>
                         <p className="text-muted-foreground text-sm max-w-3xl mt-1">
-                            Observing agent Chain of Thought (CoT) through Klein-Gordon diffusion patterns in Poincaré projection (x&sup2; + y&sup2; &lt; 1).
+                            Steps of agent runs recorded through <code>/api/admin/runs</code>, drawn at the coordinates the agent reported.
                         </p>
                     </div>
 
                     <div className="flex gap-2">
                         <Button 
                             variant="outline"
-                            onClick={() => {
-                                loadRuns();
-                                fetchHistory();
-                            }}
+                            onClick={() => reloadRuns()}
                             className="gap-2"
                         >
                             <Clock className="h-4 w-4" />
-                            Refresh History
-                        </Button>
-                        <Button 
-                            variant={isStreaming ? "destructive" : "default"}
-                            onClick={() => setIsStreaming(!isStreaming)}
-                            className="gap-2"
-                        >
-                            {isStreaming ? <Square className="h-4 w-4" /> : <Play className="h-4 w-4" />}
-                            {isStreaming ? "Stop Monitoring" : "Start Live Feed"}
+                            Refresh
                         </Button>
                     </div>
                 </div>
@@ -414,7 +237,7 @@ export function TrajectoryPage() {
                 )}
             </div>
 
-            <div className="grid grid-cols-1 lg:grid-cols-4 gap-8">
+            <div className="grid grid-cols-1 xl:grid-cols-4 gap-8">
                 {/* Runs Selector Sidebar */}
                 <Card className="bg-black/40 border-white/5 shadow-2xl backdrop-blur-xl h-[700px] flex flex-col">
                     <CardHeader className="pb-3">
@@ -424,6 +247,11 @@ export function TrajectoryPage() {
                     <CardContent className="flex-1 overflow-hidden p-0">
                         <ScrollArea className="h-full px-4 pb-4">
                             <div className="space-y-2">
+                                {runs.length === 0 && (
+                                    <p className="text-xs text-muted-foreground">
+                                        No runs yet. An agent records one with <code>POST /api/admin/runs/start</code>, <code>/step</code> and <code>/end</code>.
+                                    </p>
+                                )}
                                 {runs.map(run => (
                                     <div 
                                         key={run.session_id}
@@ -462,7 +290,7 @@ export function TrajectoryPage() {
                 </Card>
 
                 {/* Poincaré Disk canvas */}
-                <Card className="lg:col-span-2 bg-black/40 border-white/5 shadow-2xl relative overflow-hidden backdrop-blur-xl h-[700px] flex flex-col justify-between">
+                <Card className="xl:col-span-2 bg-black/40 border-white/5 shadow-2xl relative overflow-hidden backdrop-blur-xl h-[700px] flex flex-col justify-between">
                     <div className="absolute top-0 inset-x-0 h-px bg-gradient-to-r from-transparent via-primary/50 to-transparent" />
                     <CardHeader className="flex flex-row items-center justify-between pb-2">
                         <div>
@@ -470,11 +298,11 @@ export function TrajectoryPage() {
                                 <Maximize2 className="h-4 w-4 text-primary" />
                                 Poincaré Projection
                             </CardTitle>
-                            <CardDescription>33D Lorentz ➜ 2D Hyperbolic Disk</CardDescription>
+                            <CardDescription>Coordinates reported by the agent</CardDescription>
                         </div>
                         <div className="flex items-center gap-4">
                             <Badge variant="outline" className="bg-primary/5 text-primary border-primary/20">
-                                {selectedRun ? "Telemetry Replay" : isStreaming ? "Live Feed Active" : "Static History"}
+                                {selectedRun ? selectedRun.session_id : "No run selected"}
                             </Badge>
                         </div>
                     </CardHeader>
@@ -498,7 +326,6 @@ export function TrajectoryPage() {
                                 max={allPoints.length} 
                                 value={visiblePointsCount}
                                 onChange={(e) => {
-                                    setIsStreaming(false);
                                     setVisiblePointsCount(parseInt(e.target.value));
                                 }}
                                 className="w-full h-1.5 bg-white/10 rounded-lg appearance-none cursor-pointer accent-primary"
@@ -524,16 +351,16 @@ export function TrajectoryPage() {
                                 <span className="text-xs text-muted-foreground">Stability (Lyapunov)</span>
                                 <span className={`font-mono text-xs ${
                                     selectedRun 
-                                    ? selectedRun.lyapunov_stability < 0 ? 'text-emerald-400' : 'text-rose-400'
+                                    ? selectedRun.lyapunov_stability < 0 ? 'text-emerald-400' : selectedRun.lyapunov_stability > 0 ? 'text-rose-400' : 'text-muted-foreground'
                                     : 'text-amber-400'
                                 }`}>
-                                    {selectedRun ? `${selectedRun.lyapunov_stability.toFixed(3)} (${selectedRun.lyapunov_stability < 0 ? 'STABLE' : 'CHAOTIC'})` : 'N/A'}
+                                    {selectedRun?.lyapunov_stability ? `${selectedRun.lyapunov_stability.toFixed(3)} (${selectedRun.lyapunov_stability < 0 ? 'STABLE' : 'CHAOTIC'})` : 'not reported'}
                                 </span>
                             </div>
                             <div className="flex justify-between items-center p-2 rounded-lg bg-white/5 border border-white/5">
                                 <span className="text-xs text-muted-foreground">Trust Score</span>
                                 <span className="font-mono text-xs text-emerald-400">
-                                    {selectedRun ? `${(selectedRun.trust_score * 100).toFixed(1)}%` : 'N/A'}
+                                    {selectedRun?.trust_score ? `${(selectedRun.trust_score * 100).toFixed(1)}%` : 'not reported'}
                                 </span>
                             </div>
                             <div className="flex justify-between items-center p-2 rounded-lg bg-white/5 border border-white/5">
@@ -563,7 +390,7 @@ export function TrajectoryPage() {
                                                 <span>{new Date(p.timestamp).toLocaleTimeString()}</span>
                                             </div>
                                             <p className="text-xs font-semibold text-white/90 truncate">
-                                                {p.metadata?.operation || "Vector Operation"}
+                                                {p.metadata?.operation || p.metadata?.action || "Step"}
                                             </p>
                                             <p className="text-[10px] text-muted-foreground font-mono leading-tight truncate">
                                                 {p.metadata?.query || `Coord: (${p.x.toFixed(3)}, ${p.y.toFixed(3)})`}

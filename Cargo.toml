@@ -27,8 +27,8 @@ hyperspace-p2p = { path = "crates/hyperspace-p2p" }
 hyperspace-billing = { path = "crates/hyperspace-billing" }
 
 # DePIN dependencies
-libp2p = { version = "0.53", features = ["tcp", "dns", "websocket", "noise", "yamux", "kad", "gossipsub", "identify", "autonat", "tokio", "quic", "macros", "ed25519"] }
-ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+libp2p = { version = "0.57", features = ["tcp", "dns", "websocket", "noise", "yamux", "kad", "gossipsub", "identify", "autonat", "tokio", "quic", "macros", "ed25519"] }
+ed25519-dalek = { version = "3" }
 blake3 = "1.5"
 zeroize = { version = "1.7", features = ["derive"] }
 bip39 = { version = "2.0", features = ["rand"] }

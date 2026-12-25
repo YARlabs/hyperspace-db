@@ -1,11 +1,9 @@
 use hyperspace_core::{Collection, EuclideanMetric, LorentzMetric, Metric, PoincareMetric};
-#[cfg(feature = "embed")]
 use hyperspace_pdk::embed::MultiVectorizer;
 use hyperspace_proto::hyperspace::{VerifyGenerationRequest, VerifyGenerationResponse};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashSet, VecDeque};
-#[cfg(feature = "embed")]
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -23,6 +21,9 @@ pub struct TribunalVerificationDetails {
     pub is_valid: bool,
     pub reason: String,
 }
+
+/// Starts `details` when the answer could not be embedded by a model.
+const NO_MODEL_NOTE: &str = "No embedding model for this metric: the answer was compared by word hashes, so the score says nothing about its meaning.";
 
 /// Fallback deterministic pseudo-vectorizer when external embedding engine is not configured
 /// or for air-gapped / test environments. Maps text onto the collection's target manifold.
@@ -322,41 +323,31 @@ pub async fn verify_generation_against_context(
     col: &dyn Collection,
     req: VerifyGenerationRequest,
 ) -> Result<VerifyGenerationResponse, String> {
-    #[cfg(feature = "embed")]
-    return verify_generation_against_context_with_vectorizer(col, req, None).await;
-
-    #[cfg(not(feature = "embed"))]
-    return verify_generation_against_context_with_vectorizer(col, req).await;
+    verify_generation_against_context_with_vectorizer(col, req, None).await
 }
 
 /// Core Tribunal Router Engine with optional vectorizer engine.
 pub async fn verify_generation_against_context_with_vectorizer(
     col: &dyn Collection,
     req: VerifyGenerationRequest,
-    #[cfg(feature = "embed")] vectorizer: Option<&Arc<MultiVectorizer>>,
+    vectorizer: Option<&Arc<MultiVectorizer>>,
 ) -> Result<VerifyGenerationResponse, String> {
     let metric = col.metric_name();
     let dim = col.dimension();
 
     // 1. Vectorize the llm_answer on the fly
-    let answer_vec: Vec<f64> = {
-        #[cfg(feature = "embed")]
-        if let Some(multi) = vectorizer {
-            match multi
-                .vectorize_for_dim(vec![req.llm_answer.clone()], metric, dim)
-                .await
-            {
-                Ok(mut vecs) if !vecs.is_empty() => vecs.remove(0),
-                _ => generate_deterministic_embedding(&req.llm_answer, metric, dim),
-            }
-        } else {
-            generate_deterministic_embedding(&req.llm_answer, metric, dim)
-        }
-        #[cfg(not(feature = "embed"))]
-        {
-            generate_deterministic_embedding(&req.llm_answer, metric, dim)
-        }
+    let embedded = match vectorizer {
+        Some(multi) => multi
+            .vectorize_for_dim(vec![req.llm_answer.clone()], metric, dim)
+            .await
+            .map_err(|e| tracing::warn!("Tribunal: embedding the answer failed: {e}"))
+            .ok()
+            .and_then(|mut vectors| vectors.pop()),
+        None => None,
     };
+    let without_model = embedded.is_none();
+    let answer_vec =
+        embedded.unwrap_or_else(|| generate_deterministic_embedding(&req.llm_answer, metric, dim));
 
     if answer_vec.is_empty() {
         return Err("Failed to vectorize LLM answer".into());
@@ -499,6 +490,12 @@ pub async fn verify_generation_against_context_with_vectorizer(
             "Low trust score ({:.2}): answer is weakly connected across context geodesic neighborhood",
             trust_score
         )
+    };
+
+    let details = if without_model {
+        format!("{NO_MODEL_NOTE} {details}")
+    } else {
+        details
     };
 
     Ok(VerifyGenerationResponse {

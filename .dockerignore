@@ -7,6 +7,12 @@ target/
 **/target/
 *.tar.gz
 
+# Local tools and release scripts
+.claude/
+.github/
+*.sh
+!scripts/*.sh
+
 # SDKs & Examples
 sdks/
 
@@ -19,13 +25,16 @@ deploy-saas/
 
 # Documentation
 docs/
-*.md
-!README.md
+**/*.md
 
 # Examples & Benchmarks
 examples/
 benchmarks/
 integrations/
+
+# Local settings and secrets
+.env
+.env.*
 
 # Data
 data/
@@ -35,7 +44,7 @@ data_v4/
 *.snap
 
 # Python
-__pycache__/
+**/__pycache__/
 *.py[cod]
 *$py.class
 .Python
@@ -43,14 +52,16 @@ venv/
 .venv/
 
 # Node
-node_modules/
-dist/
+**/node_modules/
+**/dist/
 *.log
 
 # OS
-.DS_Store
+**/.DS_Store
 Thumbs.db
 
-# Test
+# Test and deployment files
 tests/
+deploy/
+assets/
 

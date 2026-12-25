@@ -95,7 +95,7 @@ struct MinerArgs {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    dotenv::dotenv().ok();
+    dotenvy::dotenv().ok();
     hyperspace_core::check_simd();
 
     // ─── Banner ───────────────────────────────────────────────────────────────

@@ -8,7 +8,7 @@ import { DataExplorerPage } from "./pages/DataExplorerPage"
 import { GraphExplorerPage } from "./pages/GraphExplorerPage"
 import { NodesPage } from "./pages/NodesPage"
 import { SettingsPage } from "./pages/SettingsPage"
-import { MigrationPage } from "./pages/MigrationPage"
+import { ImportExportPage } from "./pages/ImportExportPage"
 import { TrajectoryPage } from "./pages/TrajectoryPage"
 import { AgentSkillsPage } from "./pages/AgentSkillsPage"
 import { PluginsPage } from "./pages/PluginsPage"
@@ -31,7 +31,7 @@ function App() {
           <Route path="/graph" element={<GraphExplorerPage />} />
           <Route path="/plugins" element={<PluginsPage />} />
           <Route path="/settings" element={<SettingsPage />} />
-          <Route path="/migration" element={<MigrationPage />} />
+          <Route path="/import-export" element={<ImportExportPage />} />
           <Route path="/trajectory" element={<TrajectoryPage />} />
           <Route path="/agent-skills" element={<AgentSkillsPage />} />
         </Route>

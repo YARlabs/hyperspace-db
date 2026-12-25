@@ -15,9 +15,18 @@ export default defineConfig([
       reactHooks.configs.flat.recommended,
       reactRefresh.configs.vite,
     ],
+    rules: {
+      // Answers of the server are read as they come
+      '@typescript-eslint/no-explicit-any': 'off',
+    },
     languageOptions: {
       ecmaVersion: 2020,
       globals: globals.browser,
     },
+  },
+  {
+    // Variants and hooks live next to their component; a change to them reloads the page
+    files: ['src/components/ui/*.tsx', 'src/hooks/*.tsx'],
+    rules: { 'react-refresh/only-export-components': 'off' },
   },
 ])

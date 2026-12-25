@@ -1,6 +1,6 @@
 [package]
 name = "hyperspace-tiering"
-version = "4.2.5"
+version = "4.3.0"
 edition = "2021"
 description = "Cloud storage tiering for HyperspaceDB (S3/MinIO chunk offloading)"
 
@@ -8,18 +8,14 @@ description = "Cloud storage tiering for HyperspaceDB (S3/MinIO chunk offloading
 # Async runtime
 tokio = { workspace = true }
 # S3-compatible object storage
-object_store = { version = "0.11", features = ["aws"] }
-# LRU cache for local chunk eviction policy
-moka = { version = "0.12", features = ["sync"] }
-# Byte handling
-bytes = "1.9"
-# Async stream handling
-futures = "0.3"
+object_store = { version = "0.14", features = ["aws"] }
+futures-util = "0.3"
 # Tracing for structured logging
 tracing = { workspace = true }
 # Tar archive for chunk directory serialization
 tar = "0.4"
 # Thread-safe mutex
 parking_lot = { workspace = true }
-# Path handling & utils
-url = "2"
+
+[dev-dependencies]
+tempfile = "3.10"

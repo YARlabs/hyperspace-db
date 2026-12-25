@@ -15,7 +15,6 @@ export function AuthPage() {
     const navigate = useNavigate()
     const location = useLocation()
 
-    // @ts-ignore
     const from = location.state?.from?.pathname || "/"
 
     const handleSubmit = async (e: React.FormEvent) => {
@@ -29,7 +28,7 @@ export function AuthPage() {
             await api.get("/status")
             setApiKey(key)
             navigate(from, { replace: true })
-        } catch (err) {
+        } catch {
             setError("Invalid API Key or Server Unreachable")
             setAuthToken("") // reset
         } finally {

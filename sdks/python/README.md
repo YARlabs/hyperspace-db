@@ -18,7 +18,7 @@ The SDK is designed for production services and benchmark tooling:
 
 ## Requirements
 
-- Python 3.8+
+- Python 3.9+
 - Running HyperspaceDB server (default gRPC endpoint: `localhost:50051`)
 
 ## Installation

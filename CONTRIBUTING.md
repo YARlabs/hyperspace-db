@@ -4,10 +4,9 @@ By submitting contributions to HyperspaceDB, you agree that your contributions w
 
 ## 🛠 Development Setup
 
-1.  **Toolchain**: Install Nightly Rust:
+1.  **Toolchain**: `rust-toolchain.toml` pins the nightly compiler; `rustup` installs it on the first build:
     ```bash
-    rustup toolchain install nightly
-    rustup default nightly
+    rustup toolchain install
     ```
 2.  **Helpers**: We use `just` for task management:
     ```bash
@@ -44,11 +43,20 @@ cargo check --workspace
 # Run all workspace unit and integration tests
 cargo test --workspace
 
+# Crash recovery: kills a writer at random moments. Run it after any storage change
+cargo test -p hyperspace-server --test crash_recovery
+
+# Known vulnerabilities in dependencies (accepted ones are listed in deny.toml)
+cargo deny check advisories
+
 # Run tests in release profile (matches production release pipeline)
 cargo test --workspace --release
 
 # Validate that performance benchmarks compile cleanly
 cargo bench --bench graph_vs_dual --no-run
+
+# Verify v4.3.0 parallel build connectivity, FlatLayer0 immutability, and update_storage invalidation
+cargo test -p hyperspace-index --test parallel_build_and_flat_l0_test
 ```
 
 ## 📜 Code Style & Lints

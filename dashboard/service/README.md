@@ -1,52 +1,53 @@
-# HyperspaceDB Migration Worker
+# hyperspace-import
 
-High-performance ETL pipeline for migrating vector data from various vector databases to HyperspaceDB.
+Copies a collection from another vector database into HyperspaceDB. Needs Node.js 22.18 or later and
+nothing else: there is no `npm install` and no build step.
 
-## Features
-- **Strategy Pattern**: Extensible architecture for adding new source databases.
-- **Streaming**: Asynchronous generators ensure low memory footprint during large migrations.
-- **Automatic Schema Mapping**: Detects dimension and metric from the source collection.
-- **Robust Ingestion**: Built-in exponential backoff and retries.
-- **Progress Monitoring**: Real-time progress reporting for dashboard integration.
-
-## Supported Sources
-- **Qdrant**: via `scroll()` API.
-- **Pinecone**: via `listPaginated()` and `fetch()`.
-- **Chroma**: via `get()` with limit/offset.
-- **Weaviate**: via GraphQL Cursor API (`after`).
-- **Milvus**: via `query()` with limit/offset.
-- **HyperspaceDB (Legacy)**: Cross-instance or version migration.
-
-## Quick Start
-
-### Installation
 ```bash
-cd integrations/migration-worker
-npm install
+cd dashboard/service
+export HYPERSPACE_API_KEY=...   # key of HyperspaceDB
+export SOURCE_API_KEY=...       # key of the source, if it has one
+
+node src/cli.ts qdrant my_collection --url http://localhost:6333 --hyperspace http://localhost:50050
 ```
 
-### Usage Example
-```typescript
-import { 
-    MigrationPipeline, 
-    HyperspaceIngester, 
-    QdrantExtractor 
-} from './src';
+| Source | Works through | Remarks |
+| :--- | :--- | :--- |
+| `qdrant` | REST | Choose one of several named vectors with `--vector` |
+| `chroma` | REST v2, v1 before 0.6 | Documents go to the metadata key `document`; `--database tenant/database` |
+| `pinecone` | REST | Serverless indexes; `--namespace` |
+| `weaviate` | REST | `--namespace` is the tenant, `--vector` a named vector |
+| `milvus` | REST v2 (2.4 and later, Zilliz Cloud) | `SOURCE_API_KEY` is a token or `user:password`; `--database` |
+| `hyperspace` | HTTP port | Another HyperspaceDB, 4.2.5 or later. For an upgrade it is not needed: the server upgrades its data itself |
 
-async function main() {
-    const source = new QdrantExtractor('http://qdrant-server:6333');
-    const target = new HyperspaceIngester('http://hyperspace-server:50051');
+`node src/cli.ts --help` lists all options.
 
-    const pipeline = new MigrationPipeline(source, target, (progress) => {
-        console.log(`Migrated ${progress.migratedVectors}/${progress.totalVectors} vectors...`);
-    });
+## What happens to the data
 
-    await pipeline.run('source_collection', 'target_collection', 500);
-}
+- **Ids** of HyperspaceDB are 32-bit numbers. Numbers in that range stay. Others (UUIDs, text, larger
+  numbers) are replaced by a hash, collisions are resolved, and the old id is kept in the metadata key
+  `_source_id`.
+- **Metadata**: text, numbers and booleans keep their type. Lists and objects are stored as JSON text.
+- **Metric**: cosine, Euclidean, dot product and Manhattan are taken over; `--metric` chooses another.
+- **Sparse vectors** and multivectors are not copied.
+
+The importer does not write into a collection that already has points unless you add `--overwrite`. An
+interrupted import is repeated the same way: every id gets the same number again. At the end the number
+of points is compared with the source. Do not write to the source while it runs.
+
+## Development
+
+```bash
+npm ci
+npm run check   # types
+npm test        # without any database
 ```
 
-## Architecture
-The worker follows the **ETL (Extract, Transform, Load)** pattern:
-1. **Extract**: `BaseExtractor` implementations fetch batches from source.
-2. **Transform**: `MigrationPipeline` ensures IDs are compatible (hashes strings to uint32) and maps schemas.
-3. **Load**: `HyperspaceIngester` handles batch insertion with retries.
+`test/databases.ts` fills running databases with test points, copies and compares them:
+
+```bash
+QDRANT_URL=http://localhost:6333 node test/databases.ts qdrant
+```
+
+A new source is a class with `inspect()` and `batches()` in `src/sources/`, listed in
+`src/sources/index.ts`, and a case in `test/databases.ts`.

@@ -1,5 +1,5 @@
 import unittest
-from hyperspace.math import local_entropy, lyapunov_convergence, koopman_extrapolate, context_resonance
+from hyperspace.math import fitting_curvature, local_entropy, lyapunov_convergence, koopman_extrapolate, context_resonance
 
 class TestCognitiveMath(unittest.TestCase):
     def test_local_entropy(self):
@@ -33,6 +33,14 @@ class TestCognitiveMath(unittest.TestCase):
         current = [0.15, 0.25]
         predicted = koopman_extrapolate(past, current, steps=1.0, c=1.0)
         self.assertEqual(len(predicted), 2)
+
+    def test_vectors_outside_the_ball_are_euclidean(self):
+        path = [[1.0, 2.0], [2.0, 3.0]]
+        curvature = fitting_curvature(path)
+        predicted = koopman_extrapolate(*path, steps=1.0, c=curvature)
+        self.assertAlmostEqual(predicted[0], 3.0, places=4)
+        self.assertAlmostEqual(predicted[1], 4.0, places=4)
+        self.assertEqual(fitting_curvature([[0.1, 0.2]]), 1.0)
 
 if __name__ == '__main__':
     unittest.main()

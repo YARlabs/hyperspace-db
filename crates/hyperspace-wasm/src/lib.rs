@@ -152,6 +152,7 @@ impl HyperspaceDB {
                     use_wave: false,
                     skip_metadata: false,
                     defer_rerank: false,
+                    ..Default::default()
                 };
                 $idx.search(vector, &HashMap::new(), &[], &params)
             }};

@@ -73,9 +73,10 @@ pub fn init() {
         {
             Ok(file) => AuditLogDest::File(Mutex::new(file)),
             Err(e) => {
-                eprintln!(
+                tracing::error!(
                     "Failed to open audit log file '{}': {}. Falling back to stdout.",
-                    path, e
+                    path,
+                    e
                 );
                 AuditLogDest::Stdout
             }
@@ -87,6 +88,17 @@ pub fn init() {
     let logger = AuditLogger { level, dest };
     if AUDIT_LOGGER.set(logger).is_err() {
         // Already initialized
+    }
+}
+
+/// The configured level, for the dashboard.
+pub fn level_name() -> &'static str {
+    match AUDIT_LOGGER.get().map(|l| l.level) {
+        Some(AuditLogLevel::Low) => "low",
+        Some(AuditLogLevel::Medium) => "medium",
+        Some(AuditLogLevel::High) => "high",
+        Some(AuditLogLevel::Full) => "full",
+        Some(AuditLogLevel::Off) | None => "off",
     }
 }
 
@@ -125,7 +137,7 @@ pub fn log_action(
     if let Ok(json_str) = serde_json::to_string(&entry) {
         match &logger.dest {
             AuditLogDest::Stdout => {
-                println!("{}", json_str);
+                tracing::info!("{}", json_str);
             }
             AuditLogDest::File(file_mutex) => {
                 if let Ok(mut file) = file_mutex.lock() {

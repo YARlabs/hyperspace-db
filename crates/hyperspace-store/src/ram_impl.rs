@@ -187,6 +187,11 @@ impl VectorStore {
         self.count.load(Ordering::Relaxed)
     }
 
+    /// Nothing to persist: the store lives in RAM.
+    pub fn sync(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+
     pub fn set_count(&self, c: usize) {
         self.count.store(c, Ordering::Relaxed);
     }

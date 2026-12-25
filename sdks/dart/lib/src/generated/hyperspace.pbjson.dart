@@ -992,6 +992,24 @@ const SearchTextRequest$json = {
       '10': 'efSearch',
       '17': true
     },
+    {
+      '1': 'graph_depth',
+      '3': 11,
+      '4': 1,
+      '5': 13,
+      '9': 3,
+      '10': 'graphDepth',
+      '17': true
+    },
+    {
+      '1': 'graph_limit',
+      '3': 12,
+      '4': 1,
+      '5': 13,
+      '9': 4,
+      '10': 'graphLimit',
+      '17': true
+    },
   ],
   '3': [
     SearchTextRequest_FilterEntry$json,
@@ -1001,6 +1019,8 @@ const SearchTextRequest$json = {
     {'1': '_bm25_options'},
     {'1': '_hybrid_alpha'},
     {'1': '_ef_search'},
+    {'1': '_graph_depth'},
+    {'1': '_graph_limit'},
   ],
 };
 
@@ -1034,10 +1054,12 @@ final $typed_data.Uint8List searchTextRequestDescriptor = $convert.base64Decode(
     'JpZF9hbHBoYRgHIAEoAkgBUgtoeWJyaWRBbHBoYYgBARInCg9pbmNsdWRlX3BheWxvYWQYCCAB'
     'KAhSDmluY2x1ZGVQYXlsb2FkEmAKEWNvbXBvbmVudF93ZWlnaHRzGAkgAygLMjMuaHlwZXJzcG'
     'FjZS5TZWFyY2hUZXh0UmVxdWVzdC5Db21wb25lbnRXZWlnaHRzRW50cnlSEGNvbXBvbmVudFdl'
-    'aWdodHMSIAoJZWZfc2VhcmNoGAogASgNSAJSCGVmU2VhcmNoiAEBGjkKC0ZpbHRlckVudHJ5Eh'
-    'AKA2tleRgBIAEoCVIDa2V5EhQKBXZhbHVlGAIgASgJUgV2YWx1ZToCOAEaQwoVQ29tcG9uZW50'
-    'V2VpZ2h0c0VudHJ5EhAKA2tleRgBIAEoCVIDa2V5EhQKBXZhbHVlGAIgASgCUgV2YWx1ZToCOA'
-    'FCDwoNX2JtMjVfb3B0aW9uc0IPCg1faHlicmlkX2FscGhhQgwKCl9lZl9zZWFyY2g=');
+    'aWdodHMSIAoJZWZfc2VhcmNoGAogASgNSAJSCGVmU2VhcmNoiAEBEiQKC2dyYXBoX2RlcHRoGA'
+    'sgASgNSANSCmdyYXBoRGVwdGiIAQESJAoLZ3JhcGhfbGltaXQYDCABKA1IBFIKZ3JhcGhMaW1p'
+    'dIgBARo5CgtGaWx0ZXJFbnRyeRIQCgNrZXkYASABKAlSA2tleRIUCgV2YWx1ZRgCIAEoCVIFdm'
+    'FsdWU6AjgBGkMKFUNvbXBvbmVudFdlaWdodHNFbnRyeRIQCgNrZXkYASABKAlSA2tleRIUCgV2'
+    'YWx1ZRgCIAEoAlIFdmFsdWU6AjgBQg8KDV9ibTI1X29wdGlvbnNCDwoNX2h5YnJpZF9hbHBoYU'
+    'IMCgpfZWZfc2VhcmNoQg4KDF9ncmFwaF9kZXB0aEIOCgxfZ3JhcGhfbGltaXQ=');
 
 @$core.Deprecated('Use bm25OptionsDescriptor instead')
 const Bm25Options$json = {
@@ -1405,6 +1427,24 @@ const SearchRequest$json = {
       '10': 'efSearch',
       '17': true
     },
+    {
+      '1': 'graph_depth',
+      '3': 16,
+      '4': 1,
+      '5': 13,
+      '9': 5,
+      '10': 'graphDepth',
+      '17': true
+    },
+    {
+      '1': 'graph_limit',
+      '3': 17,
+      '4': 1,
+      '5': 13,
+      '9': 6,
+      '10': 'graphLimit',
+      '17': true
+    },
   ],
   '3': [
     SearchRequest_FilterEntry$json,
@@ -1416,6 +1456,8 @@ const SearchRequest$json = {
     {'1': '_bm25_options'},
     {'1': '_mrl_dimension'},
     {'1': '_ef_search'},
+    {'1': '_graph_depth'},
+    {'1': '_graph_limit'},
   ],
 };
 
@@ -1452,11 +1494,13 @@ final $typed_data.Uint8List searchRequestDescriptor = $convert.base64Decode(
     'bG9hZBgLIAEoCFIOaW5jbHVkZVBheWxvYWQSXAoRY29tcG9uZW50X3dlaWdodHMYDCADKAsyLy'
     '5oeXBlcnNwYWNlLlNlYXJjaFJlcXVlc3QuQ29tcG9uZW50V2VpZ2h0c0VudHJ5UhBjb21wb25l'
     'bnRXZWlnaHRzEhkKCHVzZV93YXZlGA0gASgIUgd1c2VXYXZlEh0KCnZlY3Rvcl9mMzIYDiADKA'
-    'JSCXZlY3RvckYzMhIgCgllZl9zZWFyY2gYDyABKA1IBFIIZWZTZWFyY2iIAQEaOQoLRmlsdGVy'
-    'RW50cnkSEAoDa2V5GAEgASgJUgNrZXkSFAoFdmFsdWUYAiABKAlSBXZhbHVlOgI4ARpDChVDb2'
-    '1wb25lbnRXZWlnaHRzRW50cnkSEAoDa2V5GAEgASgJUgNrZXkSFAoFdmFsdWUYAiABKAJSBXZh'
-    'bHVlOgI4AUIPCg1faHlicmlkX3F1ZXJ5Qg8KDV9oeWJyaWRfYWxwaGFCDwoNX2JtMjVfb3B0aW'
-    '9uc0IQCg5fbXJsX2RpbWVuc2lvbkIMCgpfZWZfc2VhcmNo');
+    'JSCXZlY3RvckYzMhIgCgllZl9zZWFyY2gYDyABKA1IBFIIZWZTZWFyY2iIAQESJAoLZ3JhcGhf'
+    'ZGVwdGgYECABKA1IBVIKZ3JhcGhEZXB0aIgBARIkCgtncmFwaF9saW1pdBgRIAEoDUgGUgpncm'
+    'FwaExpbWl0iAEBGjkKC0ZpbHRlckVudHJ5EhAKA2tleRgBIAEoCVIDa2V5EhQKBXZhbHVlGAIg'
+    'ASgJUgV2YWx1ZToCOAEaQwoVQ29tcG9uZW50V2VpZ2h0c0VudHJ5EhAKA2tleRgBIAEoCVIDa2'
+    'V5EhQKBXZhbHVlGAIgASgCUgV2YWx1ZToCOAFCDwoNX2h5YnJpZF9xdWVyeUIPCg1faHlicmlk'
+    'X2FscGhhQg8KDV9ibTI1X29wdGlvbnNCEAoOX21ybF9kaW1lbnNpb25CDAoKX2VmX3NlYXJjaE'
+    'IOCgxfZ3JhcGhfZGVwdGhCDgoMX2dyYXBoX2xpbWl0');
 
 @$core.Deprecated('Use filterDescriptor instead')
 const Filter$json = {

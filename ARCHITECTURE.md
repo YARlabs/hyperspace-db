@@ -145,7 +145,7 @@ HyperspaceDB relies on principles from modern cosmology to execute vector search
 4. **Density Pruning (The $S_8$ Void Tension):**
    Akin to cosmic voids and clustered galaxies, HyperspaceDB performs Density-based Graph Pruning. Outlying vectors inherit restricted edge mappings, reducing RAM.
 5. **Memory Reconsolidation (AI Sleep Mode):**
-   Continuous Riemannian SGD pulls vectors towards an attractor state (e.g. Flow Matching) directly via `TriggerReconsolidation`, restructuring the graph dynamically without full re-indexing.
+   Continuous Riemannian SGD (`MemoryReconsolidator`) pulls up to 512 nearest vectors towards a target attractor via `TriggerReconsolidation` (`Collection::reconsolidate`, supporting `poincare`, `cosine`, `lorentz`, and `l2`), updates `ExactVectorStore`, invalidates stale flat Layer-0 copies, and relinks affected nodes while preserving metadata.
 6. **Relativistic Traversal (Dirac & Momentum):**
    Implicit edges in the graph are navigated using **Momentum Traversal**. Instead of greedy steps, the engine uses **Koopman Extrapolations** (SDK) to predict the next node in the semantic trajectory, simulating inertia in the latent space.
 7. **Cross-Feature Matching (Wasserstein-1):**
@@ -214,7 +214,7 @@ HyperspaceDB uses an **LSM-Tree** inspired architecture with hardware-level **Di
 ```mermaid
 graph TD
     subgraph "Local NVMe Storage"
-        WAL_FILES[wal_segment_*.log]
+        WAL_FILES[wal.log / wal.frozen.*]
         META[meta.json / state.json]
         C0[chunk_0.hyp - Direct I/O]
         C1[chunk_1.hyp - Direct I/O]
@@ -246,16 +246,20 @@ To bypass OS page cache double-buffering and eradicate tail latency spikes durin
   * **macOS / BSD**: Configured with `fcntl(fd, F_NOCACHE, 1)` to disable unified buffer cache pollution during massive dataset scans.
 * **Predictable Tail Latency (p99)**: Eliminates kernel page flush pauses, reducing disk read jitter from >4 ms to under 0.35 ms.
 
-### 2. MemTable & WAL v3
-New vectors are first appended to the **Write-Ahead Log (WAL)** and simultaneously indexed in an in-memory **HNSW MemTable**.
-* **WAL Format**: `[Magic: u8][Length: u32][CRC32: u32][OpCode: u8][Data...]`.
-* **Rotation**: Once the WAL reaches `HS_WAL_SEGMENT_SIZE_MB`, it is rotated (frozen).
-* **Flushing**: A background **Flush Worker** converts the frozen segment into a highly optimized, immutable **HNSW Chunk** (`.hyp`).
-* **RAM Reclamation**: After the flush completes, the old MemTable is atomically swapped for a fresh one, freeing up significant memory.
-* **Durability Modes**:
+### 2. MemTable, WAL and recovery
+Every shard has its own directory, log and state (`shard_open.rs`, `shard_writes.rs`, `shard_storage.rs`):
+* `wal.log`, `wal.frozen.<n>`: every write since the last checkpoint. Record format: `[Magic: u8][Length: u32][CRC32: u32][OpCode: u8][Data...]`.
+* the memtable: vector files, `index.snap` and `exact_f32/`; `chunk_<uuid>.hyp` directories: immutable chunks.
+* `state.json`: which of these are current, the id map, and the last log segment they contain. It is replaced atomically and is the commit point of checkpoints, sealing, rebuilds and compaction.
+
+* **Writes** go to the log and the memtable; a write is acknowledged once it is in the log.
+* **Recovery** loads what `state.json` names and replays the log segments after it. Replay is idempotent, so a crash at any moment is safe. `tests/crash_recovery.rs` kills a writer at random moments for every durability mode and shard count.
+* **Sealing**: when the log reaches `HS_WAL_SEGMENT_SIZE_MB` or the memtable its RAM budget, and it holds at least `HS_SEAL_MIN_VECTORS` vectors, the memtable becomes an immutable chunk and an empty one takes its place.
+* **One current version**: a point is live in the memtable or in exactly one chunk. Each chunk keeps the set of ids it still owns; a chunk without any is deleted.
+* **Durability Modes** (all of them survive a crash of the process):
     1. **Strict** (group commit, v4.2.5): every acknowledged write is covered by an `fdatasync`. Writers append under the WAL lock but wait for durability *after* releasing it (`CommitTicket::wait`): the first waiter becomes the leader and one `fdatasync` releases every concurrent writer, so N strict writers cost ~1 fsync instead of N serialized ones.
     2. **Batch**: records are handed to the OS on the batch interval; the background `hs-wal-sync` thread fsyncs them (`HYPERSPACE_WAL_BATCH_INTERVAL`, default 100 ms). No writer pays an fsync under the WAL lock.
-    3. **Async**: Relies on OS page cache. Max speed.
+    3. **Async** (default): Relies on OS page cache. Max speed; a power loss can cost the latest writes.
 
 ### 3. Immutable Chunks (SSTables) & Direct Access
 Data is stored in segmented `.hyp` files, each containing a subset of the collection.
@@ -266,10 +270,11 @@ Data is stored in segmented `.hyp` files, each containing a subset of the collec
 
 ### 4. S3 Cloud Tiering (hyperspace-tiering)
 Cold chunks can be transparently offloaded to **S3-compatible storage**.
-* **Local Cache**: A byte-weighted **LRU cache** manages local disk usage (`HS_MAX_LOCAL_CACHE_GB`).
+* **Upload**: finished chunks are uploaded in the background; a chunk leaves the local disk only once the bucket has it.
+* **Local Cache**: uploaded chunks used last stay on the disk, up to `HS_MAX_LOCAL_CACHE_GB` for the whole server.
 * **Dynamic Fetch**: Chunks not present locally are automatically downloaded on-demand during search.
 
----arch.
+
 
 ---
 
@@ -381,7 +386,11 @@ ptr = base_ptr + offset -> [64B FlatNodeHeader | Neighbors [u32; M] | Quantized 
 ```
 
 * **Cacheline Alignment**: Uses `AlignedBuffer` with `alloc_zeroed` at 64-byte boundaries. Every header, neighbor list, and vector payload starts at an exact multiple of 64 bytes, avoiding split cache line reads on modern CPU architectures.
-* **Automatic Snapshot Freezing (v4.2.2)**: `HnswIndex::save_snapshot` automatically freezes the Layer-0 graph into `FlatLayer0Segment` and flushes `flat_l0.bin` sidecars on snapshot creation. On reboot or node sync, the flat segment is memory-mapped zero-copy, eliminating the need for manual compaction triggers.
+* **Automatic Snapshot Freezing & Zero-Barrier Immutable Reads (v4.2.2 / v4.3.0)**: `HnswIndex::save_snapshot` freezes Layer-0 into `FlatLayer0Segment` and writes `flat_l0.bin` sidecars. In v4.3.0, immutable heap/mmap segments expose zero-barrier neighbor slices (`neighbors_slice_if_immutable`), `search_layer0_flat` prefetches the next beam candidate's cache lines, and `update_storage` automatically clears stale `flat_l0` copies.
+* **Connected Parallel HNSW & Exact Store NVMe Auto-Tiering (v4.3.0)**:
+  * `HnswIndex::index_nodes_parallel` (used by `RebuildIndex`, `Flush Worker`, and `Semantic Compactor`) combines a 64-node sequential warmup, atomic `(max_layer, entry_point)` CAS promotion (`entry_state: AtomicU64`), multi-threaded `index_node`, and `repair_disconnected_layer0` BFS bridging to guarantee 1 connected component.
+  * `ExactVectorStore::open_with_hint` checks `available_ram_bytes()` (< 50 µs) and `HS_EXACT_STORE_MODE=auto|mmap|direct`: when exact `f32` vectors exceed 45% of available RAM, `ExactVectorStore` automatically spills to `DirectVectorStore` (`O_DIRECT` / `F_NOCACHE` with 64 KiB `append_batch` writes and thread-local aligned read buffers) while the quantized HNSW graph remains in RAM.
+  * `MetadataIndex` interns repeated forward metadata keys via `KeyInterner` (`u32` IDs + `SmallVec`).
 * **Empirical Benchmarks (50k × 1024D)**:
   * **1-bit extreme quantization**: **+26.5% QPS** (21,362 → 27,024 QPS), **2.3x lower P99 tail latency** (169.6 µs → 72.9 µs).
   * **8-bit scalar quantization**: **+14.3% QPS**, **23% lower P99 tail latency**.
@@ -437,37 +446,20 @@ HyperspaceDB v4.2.5 eliminates memory copying and allocation bottlenecks across 
 
 ---
 
-## 🔄 Automatic Startup Migration Engine (v3.x → v4.x)
+## 🔄 Upgrading Stored Data
 
-To provide zero-friction upgrades from legacy deployments, HyperspaceDB v4 incorporates an autonomous `MigrationEngine`:
+`storage.json` in the data directory names the storage format. At startup (`upgrade.rs`):
 
-```mermaid
-graph LR
-    subgraph "Legacy Ingestion Directory"
-        LEGACY[data/ or data/legacy_v3/]
-    end
+1. **Newer format than this server knows**: it refuses to start.
+2. **Older or no marker**: everything is copied to `.before-4.3.0`. The copy is made under a temporary
+   name and renamed, so an existing copy is always complete, and it is never overwritten.
+3. **3.x collections** (`migration.rs`) are read from their log and written as new collections. The
+   originals move to `legacy_v3_migrated/` after the new collection is complete.
+4. **4.0 to 4.2 collections** are converted when they are opened: the collection-wide log is merged
+   into the logs of the shards (`sharded_engine.rs::merge_unified_wal`).
+5. The marker is written after every collection has been opened. Until then each start continues.
 
-    subgraph "Migration Pipeline"
-        SCAN[Detect v3 Format & Headers]
-        CONV[Direct IO Re-encoding & AABB Generation]
-        VAL[Cryptographic SHA-256 Checksum Validation]
-    end
-
-    subgraph "Target v4 Store"
-        V4[data_v4/{name}/]
-        ARCHIVE[data/legacy_v3_migrated/{name}/ (Safety Backup)]
-    end
-
-    LEGACY --> SCAN
-    SCAN --> CONV
-    CONV --> VAL
-    VAL --> V4
-    VAL --> ARCHIVE
-```
-
-1. **Auto-Detection**: On server boot, `MigrationEngine::run_startup_migration_with_legacy` scans `data/` and `legacy_v3/` for unmigrated v3 collections.
-2. **Deterministic Partitioning**: Legacy collections are converted directly into the high-performance v4 layout (`data_v4/{name}/`) with Direct I/O 4096-byte alignment and pre-computed AABB spatial metadata.
-3. **Safety Archive**: Original legacy files are atomically moved to `data/legacy_v3_migrated/{name}/` alongside `.migration_v4_complete.json` recording total vectors migrated and audit status.
+`hyperspace-server data rollback` swaps the copy back in with renames.
 
 ---
 
@@ -475,9 +467,12 @@ graph LR
 
 HyperspaceDB implements a hybrid replication model supporting both high-availability Cloud deployments and dynamic Edge swarms.
 
-### 1. Leader-Follower replication (Cloud)
-* **Replication Log**: Leader captures writes, incrementing Lamport clocks, and broadcasts them via gRPC streams.
-* **WAL-based Catch-up**: Followers requesting replication send their `last_logical_clock`. The Leader replays WAL segments incrementally from that clock position.
+### 1. Leader-Follower replication
+Implemented in `crates/hyperspace-server/src/replication.rs` over an internal gRPC service (`replication.proto`).
+* **Numbered changes**: the leader numbers its changes and keeps the latest ones in memory (`HS_REPLICATION_BUFFER_MB`). A follower that knows its position (epoch + sequence) gets the changes after it; every other follower gets a full snapshot first. A restarted leader starts a new epoch.
+* **Snapshots**: points the follower already has are skipped, points and collections the leader does not have are removed. Changes made meanwhile are replayed afterwards; they carry whole points, so repeating one is harmless.
+* **Errors**: a follower that cannot apply a change forgets its position and synchronizes again instead of silently diverging.
+* **Not covered**: automatic failover, and graph edges added by users.
 
 ### 2. Edge-to-Edge Gossip Swarm (Robotics / P2P)
 Used for decentralized networks without a central coordinator:
@@ -515,7 +510,7 @@ graph TD
 
 ### Cold Storage & Lazy Loading
 1. **Lazy Loading**: Collections do not consume memory on startup; only collection metadata schemas are read. Active HNSW structures load on-demand during the first search/get operation.
-2. **Idle Eviction (Reaper)**: A background monitor tracks collection access times. Collections inactive for over 1 hour are automatically serialized to disk and pruned from memory.
+2. **Idle Eviction (Reaper)**: A background monitor tracks collection access times. Collections inactive for over 1 hour (`HS_IDLE_TIMEOUT_SEC`, `0` = never) are automatically serialized to disk and pruned from memory.
 3. **Graceful Shutdown**: Core `Collection` drop implementations ensure that active background indexing loops, UDP gossip heartbeats, and snapshot threads are immediately cancelled to prevent memory leaks and thread panics.
 4. **Jemalloc Tuning**: Integrated with aggressive OS dirty-page decay models (`dirty_decay_ms:0`) to guarantee memory reclamation post-vacuuming.
 
@@ -524,7 +519,7 @@ graph TD
 ## 🏙 Multi-Tenancy
 
 * **Logical Isolation**: Collection namespaces are physically separated by `user_id` prefixes: `{user_id}_{collection_name}`.
-* **API Protection**: Authenticated requests must carry the `x-hyperspace-user-id` header, which restricts execution scope entirely to the tenant's namespace.
+* **API Protection**: The API key determines the tenant and the role (`auth.rs`); one table maps every HTTP route and gRPC method to the role it needs. Only administrators may act for another tenant through `x-hyperspace-user-id`.
 * **Accounting Engine**: Per-tenant memory footprints and disk allocations (including `mmap` segments) are tracked dynamically to support resource-based billing models.
 
 ---
@@ -591,7 +586,7 @@ graph LR
 | **Cold Startup / Migration** | < 50 ms | **< 45 ms** | — | Automatic non-blocking startup migration (data -> data_v4) |
 | **Synchronous Snapshot** | ~500 ms | **~320 ms** | — | Page-aligned Direct I/O streaming |
 
-> 📌 *Empirically verified in [BENCHMARK_V3_VS_V4_REPORT.md](file:///Users/sergeyglukhota/Downloads/cursor-tutor/YAR_INK/hyperspace-db/BENCHMARK_V3_VS_V4_REPORT.md) and [BENCHMARK_GRAND_REPORT.md](file:///Users/sergeyglukhota/Downloads/cursor-tutor/YAR_INK/hyperspace-db/BENCHMARK_GRAND_REPORT.md) on Apple Silicon / target-cpu=native.*
+> 📌 *Empirically verified in [BENCHMARK_V3_VS_V4_REPORT.md](BENCHMARK_V3_VS_V4_REPORT.md) and `BENCHMARK_GRAND_REPORT.md` on Apple Silicon / target-cpu=native.*
 
 ### 12. Performance & Recall Audit (v4.2.5)
 * **Flat Layer-0 Arena (`hyperspace-index::layer0`)**: all layer-0 neighbor lists of the *live* graph sit in fixed-stride `[seq | count | n_0 … n_cap]` slots of geometrically growing `AtomicU32` segments. Readers take a lock-free seqlock snapshot; writers serialize per slot by CAS on `seq`. Upper levels use `Box<[RwLock<SmallVec<[NodeId; 16]>>]>`, which is empty for the `1 − 1/M` of nodes that only live on layer 0. The beam prefetches the next candidate's slot while scoring the current neighbors.
@@ -615,7 +610,7 @@ graph LR
 
 ## 🗜️ Multi-Tier Vector Quantization & Rerank Engine (v4.0.0)
 
-HyperspaceDB v4.0.0 integrates five distinct quantization precision tiers, verified empirically across 20,000 unit-normalized 1024D embeddings (see [BENCHMARK_QUANTIZATION_SWEEP.md](file:///Users/sergeyglukhota/Downloads/cursor-tutor/YAR_INK/hyperspace-db/BENCHMARK_QUANTIZATION_SWEEP.md)):
+HyperspaceDB v4.0.0 integrates five distinct quantization precision tiers, verified empirically across 20,000 unit-normalized 1024D embeddings (see [BENCHMARK_QUANTIZATION_SWEEP.md](BENCHMARK_QUANTIZATION_SWEEP.md)):
 
 | Mode | Bits / Dim | Bytes / Vec | Compression | Single-Pass Recall@10 | With Server Rerank | Search QPS (single-pass → rerank) | Target Workload |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
@@ -736,19 +731,8 @@ graph LR
 
 ### 3. Disk-Backed Voronoi Compaction (`SemanticCompactor`)
 * During background index consolidation, `SemanticCompactor` partitions immutable `.hyp` files into Voronoi chunks.
-* **Lossless input (v4.2.5)**: compaction exports every flushed chunk (via its manifest) plus the MemTable — MemTable entries win on ID collisions — writes the new chunks (manifest + snapshot) first, and only then removes the chunks it re-ingested. Legacy chunks without a manifest are kept untouched.
+* **Lossless input (v4.2.5)**: compaction exports every flushed chunk (via its manifest) plus the MemTable — points superseded by a newer version are skipped — writes the new chunks (manifest + snapshot) first, and only then removes the chunks it re-ingested. Legacy chunks without a manifest are kept untouched.
 * Leaves are emitted strictly in **row order**, enabling sequential streaming disk writes without filesystem random-access fragmentation.
-
----
-
-## 🔄 Autonomous Startup Migration Engine (`MigrationEngine`)
-
-The v4.0.0 server initializes an autonomous migration scanner on startup:
-1. **Discovery**: Scans `data/` and `data/legacy_v3/` for legacy v3.x collections marked by `meta.json` or `chunk_*.hyp`.
-2. **Transformation**: Converts unaligned chunks into 4096-byte page-aligned `DirectVectorStore` layouts in `data_v4/{collection_name}/`.
-3. **Audit Manifest**: Writes `.migration_v4_complete.json` recording vector count and commit timestamp.
-4. **Idempotency Guarantee**: Migration checks `!v4_data_dir.join(name).exists()` and blacklists `legacy_v3_migrated/`. Once migrated, collections are permanently excluded, adding **< 0.5 ms** overhead on all future boots.
-5. **Disaster Recovery**: Original v3 files are archived to `data/legacy_v3_migrated/{collection_name}/` without data loss.
 
 ---
 

@@ -33,6 +33,7 @@ impl EmbedGeometry {
         }
     }
 
+    #[cfg(any(feature = "local-onnx", feature = "huggingface"))]
     fn normalize(&self, vec: &mut [f64]) {
         const EPS: f64 = 1e-5;
         let norm: f64 = vec.iter().map(|x| x * x).sum::<f64>().sqrt();

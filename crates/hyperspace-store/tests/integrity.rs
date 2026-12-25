@@ -81,15 +81,14 @@ fn test_wal_crc_corruption() {
     })
     .unwrap();
 
-    // Since 2nd record is corrupted, we should only get 1st record.
-    // And file should be truncated to end of 1st record.
+    // Only the damaged record is lost: the third one was acknowledged and is intact.
+    assert_eq!(count, 2, "records behind the damage are recovered");
     assert_eq!(
-        count, 1,
-        "Should recover only 1 record due to CRC failure in 2nd"
+        fs::read(&path).unwrap(),
+        data,
+        "the segment is never cut in front of valid records"
     );
-
-    let recovered_len = fs::metadata(&path).unwrap().len();
-    assert!(recovered_len < data.len() as u64);
+    assert!(dir.path().join("wal_crc.log.corrupt").exists());
 }
 
 #[test]

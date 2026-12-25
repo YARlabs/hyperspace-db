@@ -157,11 +157,8 @@ impl SuperKMeans {
         config: SuperKMeansConfig,
     ) -> Self {
         assert!(dimensionality > 0, "dimensionality must be positive");
-        let pruner = Arc::new(ADSamplingPruner::new(
-            dimensionality,
-            PRUNER_INITIAL_THRESHOLD,
-            config.seed,
-        ));
+        let pruner =
+            ADSamplingPruner::shared(dimensionality, PRUNER_INITIAL_THRESHOLD, config.seed);
         Self::with_shared_pruner(n_clusters, dimensionality, config, pruner)
     }
 

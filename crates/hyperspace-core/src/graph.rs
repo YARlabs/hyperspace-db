@@ -58,6 +58,20 @@ impl EdgeRelation {
         matches!(self, Self::Supersedes | Self::Contains)
     }
 
+    /// Name of a relation as [`Self::from_str_label`] reads it; a number for custom ones.
+    pub fn label(relation: u16) -> String {
+        let name = match Self::from_u16(relation) {
+            Self::Owns => "OWNS",
+            Self::DependsOn => "DEPENDS_ON",
+            Self::Supersedes => "SUPERSEDES",
+            Self::Amends => "AMENDS",
+            Self::Contains => "CONTAINS",
+            Self::References => "REFERENCES",
+            Self::Custom(number) => return number.to_string(),
+        };
+        name.to_string()
+    }
+
     pub fn from_str_label(label: &str) -> u16 {
         if let Ok(num) = label.parse::<u16>() {
             return num;
@@ -551,7 +565,7 @@ impl DynamicGraph {
     /// Automatically expands capacity if node ID exceeds current bounds.
     fn ensure_node_capacity(&self, node_id: u32) {
         if node_id >= 20_000_000 {
-            eprintln!("⚠️ [GraphEngine] Node ID {node_id} exceeds safety limit (20M). Skipping oversized allocation.");
+            tracing::warn!("⚠️ [GraphEngine] Node ID {node_id} exceeds safety limit (20M). Skipping oversized allocation.");
             return;
         }
         let required = (node_id as usize) + 1;
@@ -626,6 +640,22 @@ impl DynamicGraph {
         let list = guard[idx].read();
         let res: Vec<CompactEdge> = list.iter().filter(|e| e.is_active()).copied().collect();
         res
+    }
+
+    /// Nodes with an active edge to `node` that `relation` accepts. Edges are stored by source,
+    /// so this looks at all of them.
+    pub fn sources_of(&self, node: u32, relation: impl Fn(u16) -> bool) -> Vec<u32> {
+        let guard = self.adj.read();
+        (0u32..)
+            .zip(guard.iter())
+            .filter(|(_, edges)| {
+                edges
+                    .read()
+                    .iter()
+                    .any(|e| e.target == node && e.is_active() && relation(e.relation))
+            })
+            .map(|(source, _)| source)
+            .collect()
     }
 
     /// Multi-hop BFS reachability compiling directly into `RoaringBitmap`.

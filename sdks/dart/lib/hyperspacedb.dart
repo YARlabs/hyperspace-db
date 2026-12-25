@@ -5,4 +5,10 @@ export 'src/client.dart';
 export 'src/agents.dart';
 export 'src/math.dart';
 export 'src/generated/hyperspace.pb.dart'
-    show EdgeItem, MetadataInductionRuleProto;
+    show
+        Bm25Options,
+        CollectionSchema,
+        EdgeItem,
+        MetadataInductionRuleProto,
+        MrlLayer,
+        VectorComponent;

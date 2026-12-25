@@ -1,9 +1,11 @@
-/target/
+# No slash at the end: `target` may be a symlink to another disk, and `target/` matches only folders
+target
 deploy-saas/
-**/target/
 sdks/python/venv
 __pycache__
 **/*.pyc
+*.egg-info/
+venv_deploy/
 .DS_Store
 .dart_tool/
 Cargo.lock
@@ -18,10 +20,14 @@ Cargo.lock
 **/*.log
 **/*.bin
 **/*.sh
+!scripts/*.sh
+!sdks/*/generate_protos.sh
+!deploy/compliance/**/*.sh
 **/*.tar.gz
 **/TODO*.md
 # Directories
-benchmarks/
+benchmarks/*
+!benchmarks/run_all_collections_kag_benchmark.py
 **/venv/
 venv/
 data/
@@ -30,4 +36,6 @@ docs/book/
 node_modules/
 dist/
 package-lock.json
+!dashboard/package-lock.json
+!dashboard/service/package-lock.json
 BENCHMARK*.*

@@ -1,6 +1,23 @@
 # Hardened StatefulSet Deployment Template for HyperspaceDB
 # Aligned with SOC 2 CC6.3 (Least Privilege) and CC6.5 (Host Security)
+#
+# Create the key first:
+#   kubectl -n prod create secret generic hyperspace-api-key --from-literal=key="$(openssl rand -hex 32)"
 
+apiVersion: v1
+kind: Service
+metadata:
+  name: hyperspace
+  namespace: prod
+spec:
+  selector:
+    app: hyperspace-db
+  ports:
+    - name: grpc
+      port: 50051
+    - name: http
+      port: 50050
+---
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -19,48 +36,35 @@ spec:
       labels:
         app: hyperspace-db
     spec:
+      # Snapshots are written on shutdown.
+      terminationGracePeriodSeconds: 120
+      # The database does not talk to Kubernetes.
+      automountServiceAccountToken: false
       # Pod Security Context - Enforces non-root container execution
       securityContext:
         runAsNonRoot: true
-        runAsUser: 1000
-        runAsGroup: 1000
-        fsGroup: 1000
+        # The user of the image. `fsGroup` gives it the volume, so no container needs root for that.
+        runAsUser: 1001
+        runAsGroup: 1001
+        fsGroup: 1001
+        fsGroupChangePolicy: OnRootMismatch
         seccompProfile:
           type: RuntimeDefault
 
       # Node scheduling: Node tolerations are empty by default.
       # Database workloads should NOT run on Control Plane (Master) nodes.
       tolerations: []
-      
-      initContainers:
-        - name: fix-permissions
-          image: busybox:1.36.1
-          securityContext:
-            runAsUser: 0 # Temporary root privileges to modify volume ownership
-            allowPrivilegeEscalation: false
-            capabilities:
-              drop:
-                - ALL
-          command:
-            [
-              "sh",
-              "-c",
-              "chown -R 1000:1000 /app/data && chmod -R 700 /app/data", # Secured owner-only access (no chmod 777)
-            ]
-          volumeMounts:
-            - name: data
-              mountPath: /app/data
 
       containers:
         - name: hyperspace
-          image: glukhota/hyperspace-db:v4.2.5 # Fixed image version tag (no :latest)
+          image: glukhota/hyperspace-db:4.3.0 # Fixed image version tag (no :latest)
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 50051
               name: grpc
             - containerPort: 50050
               name: http
-          
+
           # Container Security Context - Restricts OS capability access
           securityContext:
             allowPrivilegeEscalation: false
@@ -69,20 +73,51 @@ spec:
             capabilities:
               drop:
                 - ALL
-                
+
           env:
             - name: RUST_LOG
               value: "info"
             - name: HS_DATA_DIR
               value: "/app/data"
-            # Add other necessary database environment variables here...
-            
+            # Without a key the server listens on 127.0.0.1 only.
+            - name: HYPERSPACE_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: hyperspace-api-key
+                  key: key
+            # Plugins are unpacked here; the root filesystem is read-only.
+            - name: HYPERSPACE_PLUGINS_DIR
+              value: "/app/data/plugins"
+          # Loading and log replay may take long; the other probes start afterwards.
+          startupProbe:
+            httpGet:
+              path: /health
+              port: 50050
+            periodSeconds: 5
+            failureThreshold: 360
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 50050
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 50050
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: "1000m"
+              memory: "2Gi"
+            limits:
+              cpu: "4000m"
+              memory: "8Gi"
           volumeMounts:
             - name: data
               mountPath: /app/data
             - name: tmp-dir
               mountPath: /tmp # Mount temporary dir for read-only filesystem writes
-              
+
       volumes:
         - name: tmp-dir
           emptyDir: {}

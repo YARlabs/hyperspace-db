@@ -3,10 +3,26 @@
 <div align="center">
 
 [![Build Status](https://img.shields.io/github/actions/workflow/status/YARlabs/hyperspace-db/ci.yml?branch=main&style=for-the-badge)](https://github.com/YARlabs/hyperspace-db/actions)
+[![Release](https://img.shields.io/github/v/release/YARlabs/hyperspace-db?style=for-the-badge&color=blue)](https://github.com/YARlabs/hyperspace-db/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=for-the-badge)](LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-Nightly-orange.svg?style=for-the-badge)](https://www.rust-lang.org/)
+[![GitHub Stars](https://img.shields.io/github/stars/YARlabs/hyperspace-db?style=for-the-badge&color=gold)](https://github.com/YARlabs/hyperspace-db/stargazers)
+[![Last Commit](https://img.shields.io/github/last-commit/YARlabs/hyperspace-db?style=for-the-badge)](https://github.com/YARlabs/hyperspace-db/commits/main)
+[![Contributors](https://img.shields.io/github/contributors/YARlabs/hyperspace-db?style=for-the-badge)](https://github.com/YARlabs/hyperspace-db/graphs/contributors)
 
-**v4.2.5** | **The World's First Schema-Driven Spatial AI Engine & Extensible Vector Runtime (`hyperspace-pdk`).**
+[![Rust](https://img.shields.io/badge/Rust-Nightly-orange.svg?style=for-the-badge&logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![Platforms](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20(ARM64%20%7C%20x86__64)-lightgrey?style=for-the-badge)](Dockerfile)
+[![SIMD](https://img.shields.io/badge/SIMD-AVX--512%20%7C%20AVX2%20%7C%20NEON-purple?style=for-the-badge)](BENCHMARK_QUANTIZATION_SWEEP.md)
+[![Docker](https://img.shields.io/badge/Docker-Ready-2496ED?style=for-the-badge&logo=docker&logoColor=white)](Dockerfile)
+[![SDKs](https://img.shields.io/badge/SDKs-Python%20%7C%20TS%20%7C%20Go%20%7C%20Dart%20%7C%20C%2B%2B%20%7C%20ROS2-00ADD8?style=for-the-badge)](#-sdks-v4x-milestone)
+[![MCP](https://img.shields.io/badge/MCP-Supported-10B981?style=for-the-badge)](#-model-context-protocol-mcp)
+
+[![YAR.INK](https://img.shields.io/badge/Docs-YAR.INK-blue?style=for-the-badge)](https://yar.ink/docs/hyperspacedb/what-is-hyperspace)
+[![Benchmarks](https://img.shields.io/badge/Benchmarks-YAR.INK-success?style=for-the-badge)](https://yar.ink/docs/hyperspacedb/rag-benchmarks)
+[![Security](https://img.shields.io/badge/Security-Policy-red?style=for-the-badge)](SECURITY.md)
+[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen?style=for-the-badge)](CONTRIBUTING.md)
+[![Citation](https://img.shields.io/badge/Cite-CITATION.cff-informational?style=for-the-badge)](CITATION.cff)
+
+**v4.3.0** | **The World's First Schema-Driven Spatial AI Engine & Extensible Vector Runtime (`hyperspace-pdk`).**
 
 [Why Spatial AI?](#-why-a-spatial-ai-engine) • [Use Cases](#-use-cases) • [Architecture](#-architecture) • [Benchmarks](#-performance-benchmarks) • [SDKs](#-sdks)
 
@@ -33,9 +49,13 @@ AI is moving from text-in/text-out to autonomous action. Agents need *episodic m
 
 ---
 
-## 🚀 Core Pillars (v4.2.5)
+## 🚀 Core Pillars (v4.3.0)
 
 <table>
+  <tr>
+    <td>⚡ <b>Connected Parallel HNSW, Zero-Barrier FlatL0 &amp; NVMe Auto-Tiering (v4.3.0)</b></td>
+    <td><b><code>HnswIndex::index_nodes_parallel</code></b> unifies <code>RebuildIndex</code>, <code>Flush Worker</code>, and <code>Semantic Compactor</code> with a 64-node warmup, atomic <code>entry_state</code> CAS promotion, and Layer-0 BFS connectivity repair (always 1 connected component vs 27–100+, +0.7%..+1.1% Recall@10 at <code>ef=32</code>, 6–10× faster chunk flushes). <b>Zero-barrier immutable <code>FlatLayer0Segment</code></b> with L1 next-candidate prefetch reverses the previous −9%..−13% QPS drop into <b>+1.1%..+7.0% QPS</b> over live <code>Layer0Arena</code>, and <code>update_storage</code> invalidates stale flat segments. <b><code>ExactVectorStore</code> NVMe auto-tiering</b> (<code>HS_EXACT_STORE_MODE=auto|mmap|direct</code>) spills exact <code>f32</code> rerank vectors to <code>DirectVectorStore</code> (64 KiB <code>append_batch</code>, thread-local read buffers) when datasets exceed 45% of RAM. <b>Live <code>TriggerReconsolidation</code></b>, <b>metadata key interning</b> (<code>KeyInterner</code>), and an ADSampling rotation cache complete the release.</td>
+  </tr>
   <tr>
     <td>🎯 <b>Performance &amp; Recall Audit: Multi-Bit RaBitQ, PQ4 Fast-Scan, Flat Graph &amp; Group Commit (v4.2.5)</b></td>
     <td>New trained quantizers for L2 / cosine — <b>RaBitQ</b> in three widths (1-bit popcount code, 136 B per 1024-D vector; <b>extended 2-bit and 4-bit codes</b> <code>rabitq2</code> / <code>rabitq4</code>, 264 B / 520 B, scored by an int8 <code>SDOT</code> / AVX2 kernel) and <b>PQ4 fast-scan</b> (4-bit PQ with an L1-resident <code>u8</code> lookup table, 128 B). A <b>flat seqlocked Layer-0 adjacency arena</b>, <b>per-query distance-kernel dispatch</b>, multi-line prefetch and the standard <code>1/M</code> level distribution speed up the hot loop. <b>Graph repair after deletes</b> (FreshDiskANN-style, α = 1.2), <b>ACORN-style filtered traversal</b>, adaptive-ef patience, an <b>order-preserving f64 range index</b> (no query-time parsing) and a <b>cold-chunk index cache</b> with manifests fix recall and latency cliffs. Durability gains <b>WAL group commit</b>; the wire format gains compact <code>vector_f32</code> vectors in every SDK. See the 4.2.5 changelog and <a href="BENCHMARK_QUANTIZATION_SWEEP.md">BENCHMARK_QUANTIZATION_SWEEP.md</a>.</td>
@@ -62,7 +82,7 @@ AI is moving from text-in/text-out to autonomous action. Agents need *episodic m
   </tr>
   <tr>
     <td>🔌 <b>Hyperspace PDK (<code>hyperspace-pdk</code> v4.2.2)</b></td>
-    <td><code>pgrx</code>-inspired extension architecture turning HyperspaceDB into an extensible Spatial Runtime. Includes 3 built-in flagship plugins out of the box: <b><code>hs-embed</code></b> (Zero-Python in-engine Markdown chunker, multi-manifold vectorizer &amp; sequential KAG graph linker), <b><code>hs-git-ast</code></b> (instant AST codebase symbol &amp; KAG topology builder for Rust, Python, TypeScript/JS, and Go), and <b><code>hs-shield</code></b> (Zero-Knowledge <code>O(D log D)</code> FWHT orthogonal projection defending against <code>Vec2Text</code> inversion with 100% distance preservation). Exposed dynamically in Python, TypeScript, and Rust SDKs via <code>client.ext.&lt;plugin&gt;.&lt;method&gt;(...)</code>.</td>
+    <td><code>pgrx</code>-inspired extension architecture turning HyperspaceDB into an extensible Spatial Runtime. Two plugins are built in: <b><code>hs-embed</code></b> (Zero-Python in-engine Markdown chunker, multi-manifold vectorizer &amp; sequential KAG graph linker) and <b><code>hs-shield</code></b> (Zero-Knowledge <code>O(D log D)</code> FWHT orthogonal projection defending against <code>Vec2Text</code> inversion with 100% distance preservation). Others, such as <b><code>hs-git-ast</code></b> (AST codebase symbol &amp; KAG topology builder for Rust, Python, TypeScript/JS, and Go), install from the Hub. Exposed dynamically in Python, TypeScript, and Rust SDKs via <code>client.ext.&lt;plugin&gt;.&lt;method&gt;(...)</code>.</td>
   </tr>
   <tr>
     <td>📐 <b>Universal 12-Metric SIMD Vector Engine</b></td>
@@ -102,7 +122,7 @@ AI is moving from text-in/text-out to autonomous action. Agents need *episodic m
   </tr>
   <tr>
     <td>🔄 <b>Autonomous Startup Migration & Durability</b></td>
-    <td>Zero-downtime auto-migration engine converting legacy v3 collections to partitioned v4 storage. Enforces strict filtering against live <code>id_map</code> and logs <code>WalEntry::Delete</code> tombstones (OpCode 5), guaranteeing zero resurrected points across restarts and crashes.</td>
+    <td>Auto-migration at startup converting legacy v3 collections to partitioned v4 storage. Enforces strict filtering against live <code>id_map</code> and logs <code>WalEntry::Delete</code> tombstones (OpCode 5), guaranteeing zero resurrected points across restarts and crashes.</td>
   </tr>
   <tr>
     <td>🚀 <b>Hardware Performance Engine (v4.1.0)</b></td>
@@ -175,7 +195,7 @@ Execute spatial K-Means, Fréchet Mean, and Parallel Transport directly in the N
   </tr>
   <tr>
     <td>☁️ <b>S3 Cloud Tiering</b></td>
-    <td>Native <b>S3/MinIO</b> tiered storage integration. Seamlessly offload cold segments mapping Petabytes of vectors linearly without scaling local SSDs. <i>(Unlock via Cargo feature <code>s3-tiering</code> & <code>HS_STORAGE_BACKEND=s3</code>)</i>.</td>
+    <td>Collections that are rarely searched can live in <b>S3</b>, MinIO or R2: the local disk keeps the segments used last, up to a budget, and downloads others when a search needs them. <i>(Unlock via Cargo feature <code>s3-tiering</code> & <code>HS_STORAGE_BACKEND=s3</code>)</i>.</td>
   </tr>
   <tr>
     <td>🔒 <b>Zero-Knowledge ZK-Privacy</b></td>
@@ -356,17 +376,38 @@ Rerank rows use `rerank_enabled=true` with the given oversampling factor: the se
 
 ## 🔒 Security
 
-* **API Keys**: Secure endpoints with `HYPERSPACE_API_KEY` environment variable.
-* **Header**: Clients must send `x-api-key: <key>`.
-* **Zero-Knowledge**: Server stores only SHA-256 hash of the key in memory.
+* **API key**: set `HYPERSPACE_API_KEY` (for example from `openssl rand -hex 32`). It belongs to the administrator. Clients send it as `x-api-key: <key>` or `Authorization: Bearer <key>`, over HTTP and gRPC alike. Changing the variable and restarting rotates the key.
+* **Without a key the server listens on `127.0.0.1` only**, because everyone who can reach it is an administrator. `HS_ALLOW_ANONYMOUS=true` lifts this for networks that are protected otherwise.
+* **Keys for tenants and roles** (`admin`, `readwrite`, `readonly`):
+
+```bash
+# The key is shown once; the server stores its SHA-256 hash
+curl -X POST http://localhost:50050/api/admin/keys -H "x-api-key: $HYPERSPACE_API_KEY" \
+  -H "content-type: application/json" -d '{"user_id": "alice", "role": "readonly"}'
+curl http://localhost:50050/api/admin/keys -H "x-api-key: $HYPERSPACE_API_KEY"
+curl -X DELETE http://localhost:50050/api/admin/keys/<id> -H "x-api-key: $HYPERSPACE_API_KEY"
+```
+
+* **Tenants**: a key only reaches the collections of its user and those shared with it. An administrator may act for another user with `x-hyperspace-user-id`.
+* **Browsers**: cross-origin requests are refused unless the origin is listed in `HS_CORS_ORIGINS`.
+* **Plugins** are native code inside the server. Installing one needs the administrator key and a signature from `HS_PLUGIN_TRUSTED_KEYS`; see the [plugin guide](crates/hyperspace-pdk/README.md).
 
 ## 🤝 Federated Clustering & P2P Swarm (v3.0)
 HyperspaceDB implements two distinct clustering architectures designed for both high availability in the Cloud and dynamic Edge-to-Edge discovery for robotics swarms.
 
-### 1. Leader-Follower Replication (Cloud / High Availability)
-* **Node Identity**: Each node generates a unique UUID (`node_id`) and maintains a Lamport logical clock.
-* **Leader**: Handles Writes (Coordinator). Streams WAL events. Manages Cluster Topology.
-* **Follower**: Read-Only replica. Can be promoted to Leader.
+### 1. Leader-Follower Replication
+* **Leader**: accepts reads and writes. Start it with `HS_REPLICATION_ALLOWED=true` and an API key.
+* **Follower**: a read-only copy. It first receives a snapshot, then every change; after a disconnect it continues where it stopped, or takes a new snapshot if it was away for too long (`HS_REPLICATION_BUFFER_MB` on the leader, default 64).
+
+```bash
+HS_LEADER_API_KEY=<administrator key of the leader> \
+  hyperspace-server --role follower --leader http://leader:50051
+```
+
+* **TLS**: use an `https://` leader address and put its CA certificate into `HS_LEADER_CA`.
+* **Limits**: replication is asynchronous, so a follower may be slightly behind. Failover is manual: restart a follower without `--role follower` to make it the leader.
+
+* **Lag**: `hyperspace_replication_lag_changes` and `hyperspace_replication_lag_seconds` in `/metrics` of a follower, `GET /api/cluster/status`, and "Cluster Nodes" in the dashboard.
 
 ### 2. Edge-to-Edge Gossip Swarm (Robotics / Local-First)
 Designed for robotic swarms without a central Leader. Uses raw UDP multicasting to form a decentralized, self-healing network.
@@ -676,7 +717,7 @@ HyperspaceDB is designed to run efficiently on commodity hardware, but specific 
 
 ### 1. Build and Start Server
 
-Make sure you have `just` and `nightly rust` installed.
+You need `just` and `rustup`. The compiler version is pinned in `rust-toolchain.toml` and installs itself.
 
 ```bash
 # Build release binary
@@ -856,41 +897,69 @@ Configure these via `.env` file or environment variables:
 | `HS_CHUNK_CACHE_SIZE` | Loaded cold chunks kept in memory (LRU) | Integer | `64` |
 | `HS_STORAGE_FLOAT32` | f32 storage for unquantized collections | `1` / `0` | `1` |
 | `HS_MMAP_WILLNEED` / `HS_MMAP_HUGEPAGES` | Pre-fault stores / transparent huge pages (Linux) | `true` / `false` | `false` |
-| `HYPERSPACE_WAL_SYNC_MODE` | WAL durability (`strict` = group commit, `batch` = background fsync) | `strict`, `batch`, `async` | `async` |
+| `HYPERSPACE_API_KEY` | Administrator key; without one the server listens on `127.0.0.1` only | String | unset |
+| `HS_BIND_ADDR` / `HS_ALLOW_ANONYMOUS` | Listen address / allow other hosts without a key | IP / `true`, `false` | `0.0.0.0` with a key / `false` |
+| `HS_CORS_ORIGINS` | Origins whose pages may call the HTTP API | Comma separated, or `*` | none |
+| `HS_PLUGIN_TRUSTED_KEYS` / `HS_PLUGIN_ALLOW_UNSIGNED` | Ed25519 public keys accepted for plugin packages / skip the check (development) | Hex, comma separated / `true`, `false` | none / `false` |
+| `HS_REPLICATION_ALLOWED` / `HS_REPLICATION_BUFFER_MB` | Let followers connect / changes kept for reconnecting followers | `true`, `false` / MB | `false` / `64` |
+| `HS_LEADER_API_KEY` / `HS_LEADER_CA` | Follower: administrator key and CA certificate of the leader | String / path | unset |
+| `HS_SEAL_MIN_VECTORS` | Smallest in-memory part worth sealing into a chunk | Integer | `10000` |
+| `HS_CHUNK_PROBE_K` | Sealed chunks searched per query, nearest first; `0` = all. Lower values trade recall for speed | Integer | `0` |
+| `HS_HTTP_MAX_BODY_MB` | Largest HTTP request body | Integer (MB) | `64` |
+| `HS_UPGRADE_BACKUP` | Copy the data before a new version converts it | `true`, `false` | `true` |
+| `HS_IDLE_TIMEOUT_SEC` | Unload collections after this idle time; `0` = never | Seconds | `3600` |
+| `RUST_LOG` | Log filter, written to stderr | e.g. `info`, `debug` | `info` |
+| `HYPERSPACE_WAL_SYNC_MODE` | WAL durability. All modes survive a crash of the process; only `strict` guarantees acknowledged writes after a power loss (`strict` = group commit, `batch` = background fsync) | `strict`, `batch`, `async` | `async` |
 | `HS_SIMD` | Force SIMD backend | `scalar`, `avx2`, `avx512`, `neon` | auto |
 | `HS_DIRECT_IO` | Enable Direct I/O (`O_DIRECT` / `F_NOCACHE`) | `1` (true), `0` (false) | `1` |
 
 > [!IMPORTANT]
 > Since v3.1.0, `HS_DIMENSION` and `HS_METRIC` are deprecated. Use **CollectionSchema** via SDK or CLI for granular control.
 
-### 🔄 Инструкция по автоматической миграции (v3.x → v4.0.0 Migration Guide)
+### 💾 Backups
 
-В версии v4.0.0 реализована раздельная архитектура хранения данных:
-* **`data/`**: Папка legacy-данных v3.x.
-* **`data_v4/`**: Папка нового формата v4.0.0 (Direct I/O, Thread-per-core, Spatial AABB).
+`POST /api/admin/backups` or "Back up now" in the dashboard copies everything while the server runs.
+One collection can be restored beside the existing ones from the dashboard or with
+`POST /api/admin/backups/{name}/restore`; `hyperspace-server data restore <name>` replaces all data
+while the server is stopped.
 
-#### Как работает миграция (Zero-Config Upgrade):
-1. **Автоматический запуск**: При первом старте HyperspaceDB v4.0.0 сервер автоматически обнаруживает папку `data/`.
-2. **Бесшовная конвертация**: Все найденные v3-коллекции конвертируются в формат v4.0.0 и записываются в `data_v4/{collection_name}/`:
-   - Векторы выравниваются по границам страниц 4096 байт для прямого DMA-доступа (**Direct I/O**).
-   - Автоматически рассчитываются и сохраняются пространственные сегменты **Spatial AABB**.
-   - Таблица безопасности и прав доступа (`data/security.db`) автоматически переносится в `data_v4/security.db`.
-3. **Безопасное архивирование**: Исходные v3 файлы атомарно перемещаются в `data/legacy_v3_migrated/{collection_name}/` с созданием манифеста целостности `.migration_v4_complete.json` (с таймштампом и количеством векторов).
-4. **Повторные / ручные переносы**: Если в будущем пользователь скопирует старые v3 файлы или целую коллекцию в `data/` (или `data/legacy_v3/`), система при следующем перезапуске автоматически обнаружит их и смигрирует в `data_v4/`.
+| Variable | Description | Default |
+|---|---|---|
+| `HS_BACKUP_DIR` | Where backups go. Use another disk to survive the loss of this one | `.backups` in the data directory |
+| `HS_BACKUP_INTERVAL_HOURS` / `HS_BACKUP_KEEP` | Make one every so many hours / how many to keep | off / `7` |
+| `HS_BACKUP_KEY` | Encrypts backups with AES-256-GCM: 64 hexadecimal digits (`openssl rand -hex 32`) | off |
 
-#### Настройка путей через переменные окружения:
-* `HS_DATA_DIR`: Путь к активному v4 хранилищу (по умолчанию: `data_v4`).
-* `HS_LEGACY_V3_DIR`: Путь к legacy v3 хранилищу для поиска миграций (по умолчанию: `data`).
+The data directory itself is not encrypted by the server: put it on an encrypted volume (LUKS, or the
+encrypted disks of your cloud provider).
 
-#### Проверка успешности миграции:
-* В логах сервера отображаются записи:
-  ```text
-  🔄 [MigrationEngine] Found 1 legacy v3.x collection(s) to migrate to v4.0.0 (from data to data_v4)
-  🚀 [MigrationEngine] Migrating 'my_collection' from data/my_collection to v4 format in data_v4...
-  ✅ [MigrationEngine] Successfully migrated 'my_collection' (50000 vectors in 142 ms)
-  📦 [MigrationEngine] Archived legacy files to data/legacy_v3_migrated/my_collection
-  ```
-* В папке каждой коллекции `data_v4/{collection}/` создается файл `.migration_v4_complete.json`.
+### 🔄 Upgrading
+
+Start the new version with the same data directory; data of 3.x and 4.x is converted at the first
+start. Read "Breaking changes" in the [changelog](CHANGELOG.md) first: most notably, without
+`HYPERSPACE_API_KEY` the server only listens on `127.0.0.1`.
+
+1. Stop the old server and check that the disk has room for a second copy of the data.
+2. Start the new version. It copies the data to `<HS_DATA_DIR>/.before-4.3.0`, then converts it. This
+   can take minutes on large collections; `/health` answers when it is done. If the process is
+   stopped halfway, the next start continues. The copy is never overwritten.
+3. Check your data, then delete `.before-4.3.0` to free the space.
+
+To go back, stop the server and run this with the same environment, then start the old version:
+
+```bash
+hyperspace-server data rollback
+```
+
+It restores the copy. What was written since stays in `.after-4.3.0-<time>`.
+`hyperspace-server data status` and the "Storage" tab of the dashboard show the format and the copy.
+
+* **3.x** data is looked up in `HS_LEGACY_V3_DIR` (default `data`, or `HS_DATA_DIR` if that is set) and
+  converted into `HS_DATA_DIR` (default `data_v4`). The originals move to
+  `legacy_v3_migrated/`. Points deleted in 3.x may reappear, because 3.x did not store deletes.
+* **Collections made without a key** move to the administrator, so they stay in view once a key is set.
+  With `HS_STORAGE_BACKEND=s3` they are not moved; address them as `anonymous/<collection>`.
+* **Replication**: upgrade the leader and the followers together.
+* `HS_UPGRADE_BACKUP=false` skips the copy. There is no way back then, except your own backup.
 
 ### 🎯 Supported Presets
 
@@ -1002,55 +1071,45 @@ The results highlight HyperspaceDB's **Lock-Free ArcSwap Architecture** and opti
 
 ### Official Docker Images
 
-HyperspaceDB publishes three specialized Docker distribution tags to match different deployment architectures:
+| Image | Architectures | Download | Use it for |
+| :--- | :---: | ---: | :--- |
+| `glukhota/hyperspace-db:latest` | `amd64`, `arm64` | ~50 MB | Most cases. Embeddings through an API (OpenAI, Cohere, Voyage and others) work too |
+| `glukhota/hyperspace-db:latest-embed` | `amd64`, `arm64` | ~60 MB, plus the model at the first start | Embedding models that run on the server |
+| `glukhota/hyperspace-db:latest-saas` | `amd64` | ~50 MB | S3 or Cloudflare R2 as storage for rarely used data |
 
-| Image Tag | Extensions / PDK | Embedder | Architecture | Size | Ideal Use Case |
-| :--- | :---: | :---: | :---: | :---: | :--- |
-| 🚀 **`glukhota/hyperspace-db:latest`** | ✅ Built-in & External PDK (`/app/plugins`) | Deterministic Manifold & Remote APIs (`ort` disabled) | Multi-Arch (`amd64`, `arm64`) | **~50 MB** | **Default / Recommended**: Ultra-fast, lightweight vector database for production, local dev, edge, and microservices. |
-| 🧠 **`glukhota/hyperspace-db:latest-embed`** | ✅ Full PDK + Active ONNX Runtime | ✅ Built-in Local ONNX / HF Hub / Remote APIs | Multi-Arch (`amd64`, `arm64`) | **~650 MB** | **All-in-One**: Self-contained server that vectorizes raw text directly in-database without external APIs or client-side embedding libraries. |
-| ⚡ **`glukhota/hyperspace-db:latest-saas`** | ✅ Core SaaS PDK (`shield,eco`) | ❌ Offloaded to microservices (`cde-service`) | `linux/amd64` | **~48 MB** | **Managed Cloud SaaS & Kubernetes**: Engineered specifically for high-throughput cloud clusters with S3/Cloudflare R2 chunk tiering, AVX-512 SIMD, and EcoMonitor telemetry. |
-
----
+The `amd64` images need a CPU with AVX2 and FMA (2013 or later).
 
 ### Quick Start
 
-#### 1. Run Standard Engine with PDK Plugins
 ```bash
 docker run -d \
   --name hyperspace \
-  -p 50051:50051 \
   -p 50050:50050 \
-  -v $(pwd)/hs_data:/app/data \
-  -v $(pwd)/plugins:/app/plugins \
+  -p 50051:50051 \
+  -e HYPERSPACE_API_KEY=your_api_key \
+  -v hyperspace_data:/app/data \
   glukhota/hyperspace-db:latest
 ```
 
-#### 2. Run All-in-One Engine (With Built-In ONNX Embedding Model)
-```bash
-docker run -d \
-  --name hyperspace-embed \
-  -p 50051:50051 \
-  -p 50050:50050 \
-  -v $(pwd)/hs_data:/app/data \
-  -v $(pwd)/plugins:/app/plugins \
-  glukhota/hyperspace-db:latest-embed
-```
+The dashboard and the HTTP API are at `http://localhost:50050`, gRPC is at `localhost:50051`. Choose a long random key: `openssl rand -hex 32`. Without a key the server only accepts connections from inside the container.
 
-Access the Web Dashboard and Plugins Workbench at `http://localhost:50050` and gRPC at `localhost:50051`.
+To add plugins, mount a directory with `-v $(pwd)/plugins:/app/plugins`.
 
 ### Docker Compose
 
-Run the full stack with mounted data and plugins directories:
-
 ```bash
-docker-compose up -d
+HYPERSPACE_API_KEY=your_api_key docker compose up -d
 ```
+
+### Coming from Another Database
+
+[`dashboard/service`](dashboard/service/README.md) copies collections from Qdrant, Chroma, Pinecone, Weaviate, Milvus or another HyperspaceDB. It only needs Node.js.
 
 ---
 
-## 🔒 Security & SOC 2 Compliance
+## 🔒 Security
 
-HyperspaceDB comes with advanced security controls out-of-the-box, ensuring compatibility with standard enterprise compliance requirements (e.g. SOC 2, ISO 27001):
+These controls help you meet requirements such as SOC 2 or ISO 27001. The software itself is not certified, and data on disk is not encrypted: use an encrypted disk.
 
 *   **Mutual TLS (mTLS)**: Built-in TLS and client verification support for both gRPC (port `50051`) and HTTP Dashboard/API (port `50050`). Configure via `.env`:
     *   `HS_TLS_CERT=/path/to/server.crt`
@@ -1181,14 +1240,14 @@ Official 1st-party drivers with full **Functional Parity**, Tribunal Verificatio
 
 | Language | Path | Status |
 | --- | --- | --- |
-| 🐍 **Python** | [pip install hyperspacedb](https://pypi.org/project/hyperspacedb/) | ✅ v4.1.0 |
-| 🦀 **Rust** | [cargo install hyperspacedb](https://crates.io/crates/hyperspace-sdk) | ✅ v4.1.0 |
-| 🦕 **TypeScript/JS** | [npm install hyperspace-sdk-ts](https://www.npmjs.com/package/hyperspace-sdk-ts) | ✅ v4.1.0 |
-| 🕸️ **WebAssembly** | `crates/hyperspace-wasm` | ✅ v4.1.0 |
-| 🎯 **Dart/Flutter** | [hyperspacedb: ^4.1.0](https://pub.dev/packages/hyperspacedb) | ✅ v4.1.0 |
-| 🐹 **Go** | `sdks/go` | ✅ v4.1.0 |
-| 🤖 **ROS2 / C++** | `sdks/ros2`, `sdks/cpp` | ✅ v4.1.0 |
-| 🧠 **AI Agent Skills** | [npm install hyperspacedb-skills](https://www.npmjs.com/package/hyperspacedb-skills) | ✅ v4.1.0 |
+| 🐍 **Python** | [pip install hyperspacedb](https://pypi.org/project/hyperspacedb/) | ✅ v4.3.0 |
+| 🦀 **Rust** | [cargo add hyperspace-sdk](https://crates.io/crates/hyperspace-sdk) | ✅ v4.3.0 |
+| 🦕 **TypeScript/JS** | [npm install hyperspace-sdk-ts](https://www.npmjs.com/package/hyperspace-sdk-ts) | ✅ v4.3.0 |
+| 🕸️ **WebAssembly** | `crates/hyperspace-wasm` | ✅ v4.3.0 |
+| 🎯 **Dart/Flutter** | [hyperspacedb: ^4.3.0](https://pub.dev/packages/hyperspacedb) | ✅ v4.3.0 |
+| 🐹 **Go** | `go get github.com/YARlabs/hyperspace-db/sdks/go/v4` | ✅ v4.3.0 |
+| 🤖 **ROS2 / C++** | `sdks/ros2`, `sdks/cpp` | ✅ v4.3.0 |
+| 🧠 **AI Agent Skills** | [npm install hyperspacedb-skills](https://www.npmjs.com/package/hyperspacedb-skills) | ✅ v4.3.0 |
 
 > 🧠 **AI Agent Skills** (`hyperspacedb-skills`) are structured `SKILL.md` files that teach Cursor, Claude Code, Windsurf, Antigravity, and custom agents how to correctly use HyperspaceDB — covering core CRUD, graph traversal, cognitive AI (Lyapunov/Koopman), Tribunal verification, query planning, DePIN node economics, and the full 30+ MCP tool reference. Install once, all your agents understand HyperspaceDB automatically.
 

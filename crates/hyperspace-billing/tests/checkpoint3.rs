@@ -14,7 +14,6 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use ed25519_dalek::SigningKey;
-    use rand::rngs::OsRng;
     use tempfile::NamedTempFile;
 
     use hyperspace_billing::{PendingTicketStore, SignedTicket, TicketVerifier};
@@ -27,7 +26,7 @@ mod tests {
     }
 
     fn fresh_key() -> SigningKey {
-        SigningKey::generate(&mut OsRng)
+        SigningKey::from_bytes(&rand::random())
     }
 
     fn make_ticket(

@@ -1,3 +1,5 @@
+import { notify } from "@/lib/dialogs"
+import { errorText } from "@/lib/api"
 import { useState, useEffect, useRef } from "react"
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query"
 import {
@@ -10,6 +12,8 @@ import {
     uploadExtensionHsp,
     installFromHub,
     fetchHubCatalog,
+    fetchStatus,
+    grpcAddress,
     type ExtensionManifest,
     type ExtensionProcedureSchema,
 } from "@/lib/api"
@@ -194,9 +198,14 @@ export function PluginsPage() {
         queryFn: fetchExtensionsCatalog,
     })
 
-    const { data: hubCatalog = [] } = useQuery({
+    const { data: status } = useQuery({ queryKey: ["status"], queryFn: fetchStatus })
+    const grpc = grpcAddress(status)
+
+    const { data: hubCatalog = [], error: hubError, isLoading: hubLoading } = useQuery({
         queryKey: ["hub-catalog"],
         queryFn: fetchHubCatalog,
+        enabled: activeMainTab === "marketplace",
+        retry: false,
     })
 
     const { data: collectionsData } = useQuery({
@@ -212,7 +221,7 @@ export function PluginsPage() {
             setTimeout(() => setReloadBanner(null), 5000)
         },
         onError: (err: any) => {
-            alert(`Air-Gap upload error: ${err?.response?.data?.error || err.message}`)
+            notify(`Air-Gap upload error: ${errorText(err)}`)
         },
     })
 
@@ -224,7 +233,7 @@ export function PluginsPage() {
             setTimeout(() => setReloadBanner(null), 5000)
         },
         onError: (err: any) => {
-            alert(`Hub installation error: ${err?.response?.data?.error || err.message}`)
+            notify(`Hub installation error: ${errorText(err)}`)
         },
     })
 
@@ -256,6 +265,8 @@ export function PluginsPage() {
             setExecResult(null)
             setExecError(null)
         }
+        // Only when another plugin is chosen: a refreshed catalog must not clear what was typed
+        // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [selectedPlugin?.name])
 
     const handleSelectProcedure = (proc: ExtensionProcedureSchema) => {
@@ -334,7 +345,7 @@ export function PluginsPage() {
     return (
         <div className="space-y-6">
             {/* Header */}
-            <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+            <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-4">
                 <div>
                     <div className="flex items-center gap-2.5">
                         <Blocks className="h-6 w-6 text-primary" />
@@ -342,7 +353,7 @@ export function PluginsPage() {
                             PDK Extensions & Plugins
                         </h1>
                         <span className="text-xs font-mono px-2 py-0.5 rounded bg-primary/10 text-primary border border-primary/20">
-                            v{catalog?.pdk_version || "4.2.0"} (ABI {catalog?.pdk_api_version || 40200})
+                            {catalog ? `v${catalog.pdk_version} (ABI ${catalog.pdk_api_version})` : "…"}
                         </span>
                     </div>
                     <p className="text-sm text-muted-foreground mt-1">
@@ -442,7 +453,7 @@ export function PluginsPage() {
                                 External (cdylib)
                             </p>
                             <p className="text-2xl font-bold mt-1">{externalCount}</p>
-                            <p className="text-[11px] text-muted-foreground mt-0.5 font-mono truncate max-w-[180px]">
+                            <p className="text-[11px] text-muted-foreground mt-0.5 font-mono truncate max-w-[110px] xl:max-w-[180px]" title={catalog?.plugins_dir}>
                                 dir: {catalog?.plugins_dir || "./plugins"}
                             </p>
                         </div>
@@ -457,7 +468,7 @@ export function PluginsPage() {
                                 Native SIMD Metrics
                             </p>
                             <p className="text-2xl font-bold mt-1">
-                                {catalog?.supported_metrics?.length || 12}
+                                {catalog?.supported_metrics?.length ?? "—"}
                             </p>
                             <p className="text-[11px] text-muted-foreground mt-0.5">
                                 Euclidean, Hyperbolic, JSD...
@@ -474,8 +485,7 @@ export function PluginsPage() {
                         <AlertCircle className="h-5 w-5 shrink-0" />
                         <span>
                             Failed to load extensions catalog from{" "}
-                            <code className="font-mono">/api/extensions</code>. Verify the server is
-                            running v4.2.0+.
+                            <code className="font-mono">/api/extensions</code>.
                         </span>
                     </CardContent>
                 </Card>
@@ -500,7 +510,7 @@ export function PluginsPage() {
                         className="gap-2"
                     >
                         <Globe className="h-4 w-4" />
-                        Hub Marketplace ({hubCatalog.length})
+                        Hub Marketplace
                     </Button>
                 </div>
 
@@ -525,6 +535,13 @@ export function PluginsPage() {
                         </p>
                     </div>
 
+                    {hubLoading && <p className="text-sm text-muted-foreground">Loading…</p>}
+                    {hubError && (
+                        <p className="text-sm text-muted-foreground">
+                            The plugin hub (the.yar.ink) cannot be reached. Download a .hsp package elsewhere and use
+                            “Air-Gap Install”.
+                        </p>
+                    )}
                     <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
                         {hubCatalog
                             .filter((pkg) => {
@@ -619,10 +636,10 @@ export function PluginsPage() {
                 </div>
             ) : (
                 /* Main Grid: Left = Installed Plugins List, Right = Inspector & Live Runner */
-                <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+                <div className="grid grid-cols-1 xl:grid-cols-12 gap-6">
 
                 {/* Left Column: Installed Plugins */}
-                <div className="lg:col-span-5 space-y-4">
+                <div className="xl:col-span-5 space-y-4">
                     <h2 className="text-sm font-semibold uppercase tracking-wider text-muted-foreground px-1">
                         Installed Extensions ({extensions.length})
                     </h2>
@@ -762,7 +779,7 @@ export function PluginsPage() {
                 </div>
 
                 {/* Right Column: Selected Plugin Workbench & Developer Guide */}
-                <div className="lg:col-span-7">
+                <div className="xl:col-span-7">
                     {selectedPlugin ? (
                         <Card className="border-border/60 bg-card/60">
                             <CardHeader className="border-b border-border/50 pb-4">
@@ -966,7 +983,7 @@ export function PluginsPage() {
                                                 title: "Python SDK (Adaptive Extension Proxy)",
                                                 code: `from hyperspace import HyperspaceClient
 
-client = HyperspaceClient("localhost:50051")
+client = HyperspaceClient("${grpc}")
 
 # Call ${selectedPlugin.name}.${selectedProcedureName || "procedure"} dynamically:
 res = client.ext.${selectedPlugin.name}.${selectedProcedureName || "call"}(
@@ -983,7 +1000,7 @@ print(res)`,
                                                 title: "TypeScript / Node.js SDK",
                                                 code: `import { HyperspaceClient } from 'hyperspace-sdk-ts';
 
-const client = new HyperspaceClient('localhost:50051');
+const client = new HyperspaceClient('${grpc}');
 const res = await client.ext.${selectedPlugin.name}.${selectedProcedureName || "call"}(${payloadJson});
 console.log(res);`,
                                             },
@@ -991,17 +1008,17 @@ console.log(res);`,
                                                 id: "curl",
                                                 title: "HTTP REST API (Zero-Downtime Control)",
                                                 code: `# 1. Call procedure
-curl -X POST http://localhost:8080/api/ext/${selectedPlugin.name}/${selectedProcedureName || "status"} \\
-  -H "x-api-key: I_LOVE_HYPERSPACEDB" \\
+curl -X POST ${window.location.origin}/api/ext/${selectedPlugin.name}/${selectedProcedureName || "status"} \\
+  -H "x-api-key: $HYPERSPACE_API_KEY" \\
   -H "Content-Type: application/json" \\
   -d '${payloadJson.replace(/\s+/g, " ")}'
 
 # 2. Enable / Disable plugin at runtime without server restart
-curl -X POST http://localhost:8080/v1/extensions/${selectedPlugin.name}/enable -H "x-api-key: I_LOVE_HYPERSPACEDB"
-curl -X POST http://localhost:8080/v1/extensions/${selectedPlugin.name}/disable -H "x-api-key: I_LOVE_HYPERSPACEDB"
+curl -X POST ${window.location.origin}/v1/extensions/${selectedPlugin.name}/enable -H "x-api-key: $HYPERSPACE_API_KEY"
+curl -X POST ${window.location.origin}/v1/extensions/${selectedPlugin.name}/disable -H "x-api-key: $HYPERSPACE_API_KEY"
 
 # 3. Hot-reload external .dylib/.so plugins from ./plugins
-curl -X POST http://localhost:8080/v1/extensions/reload -H "x-api-key: I_LOVE_HYPERSPACEDB"`,
+curl -X POST ${window.location.origin}/v1/extensions/reload -H "x-api-key: $HYPERSPACE_API_KEY"`,
                                             },
                                         ].map((snip) => (
                                             <div key={snip.id} className="relative">

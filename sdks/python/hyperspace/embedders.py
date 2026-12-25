@@ -87,21 +87,20 @@ class GoogleEmbedder(BaseEmbedder):
     
     def __init__(self, api_key: str, model: str = "models/embedding-001"):
         try:
-            import google.generativeai as genai
+            from google import genai
         except ImportError:
-            raise ImportError("Please run 'pip install google-generativeai' to use GoogleEmbedder")
-            
-        genai.configure(api_key=api_key)
+            raise ImportError("Please run 'pip install google-genai' to use GoogleEmbedder")
+
+        self.client = genai.Client(api_key=api_key)
         self.model = model
 
     def encode(self, text: str) -> List[float]:
-        import google.generativeai as genai
-        result = genai.embed_content(
+        result = self.client.models.embed_content(
             model=self.model,
-            content=text,
-            task_type="retrieval_document"
+            contents=text,
+            config={"task_type": "RETRIEVAL_DOCUMENT"},
         )
-        return result['embedding']
+        return list(result.embeddings[0].values)
 
 class SentenceTransformerEmbedder(BaseEmbedder):
     """

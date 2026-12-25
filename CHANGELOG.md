@@ -5,6 +5,183 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.3.0] - 2026-12-17
+
+Graph connectivity, parallel chunk indexing, zero-barrier flat Layer-0 search, NVMe Direct I/O
+auto-tiering for exact rerank vectors, metadata key interning, and live manifold reconsolidation.
+This release also rewrites shard storage for crash safety, adds access control and working
+leader/follower replication. **Read "Breaking changes" before upgrading.**
+
+### Breaking changes
+* **Without `HYPERSPACE_API_KEY` the server listens on `127.0.0.1` only.** Set a key, or
+  `HS_ALLOW_ANONYMOUS=true` on a network that is protected otherwise. `docker-compose.yaml` and the
+  Kubernetes manifests now require a key instead of shipping a public one.
+* **All routes check the key and the role.** Plugin, maintenance and key management routes need an
+  administrator. Only administrators may use `x-hyperspace-user-id`.
+* **Cross-origin browser requests are refused** unless listed in `HS_CORS_ORIGINS`.
+* **Plugin packages must be signed** by a key in `HS_PLUGIN_TRUSTED_KEYS`
+  (`HS_PLUGIN_ALLOW_UNSIGNED=true` for development). The `package_path` and `hub_url` request fields
+  are gone; `HS_HUB_URL` sets the hub.
+  Packages already on the Hub have to be rebuilt, signed and published again. `Dockerfile.saas` installs the ECO
+  plugin only if the build argument `HS_PLUGIN_TRUSTED_KEYS` is given.
+* **Plugins must be rebuilt** (`api_version = 40300`), with the compiler and sources of the server they
+  are for. The server refuses others with a message; a plugin built for 4.2 could crash it before.
+* **Python SDK raises `grpc.RpcError`** instead of printing the error and returning an empty result.
+  `HyperspaceClient(..., raise_errors=False)` restores the old behavior.
+* **New on-disk layout, upgraded automatically.** The first start copies the data directory to
+  `.before-4.3.0` inside it and then converts it, so it needs free space for a second copy
+  (`HS_UPGRADE_BACKUP=false` skips the copy). Older versions cannot open the result:
+  `hyperspace-server data rollback` puts the copy back. See "Upgrading" in the README.
+* **Requests without a key act as `default_admin`** instead of `anonymous`, and collections made that
+  way move to `default_admin` at the first start. They used to go out of sight once a key was set.
+* `/api/admin/migration/*` is gone; `GET /api/admin/storage` shows the format and the copy.
+* Followers replicate with a new protocol: upgrade leader and followers together.
+* Collection names must not contain `/`, `\`, `:` or control characters, or start with a dot.
+* **Requests with mistakes get an error** instead of a wrong or empty answer: unknown filter types and
+  fields (422), vectors of the wrong length (400), missing collections in `/api/search/multi` (404),
+  unknown operations in rebuild requests (422), unknown `rule_type` in graph induction (400). In a
+  batch, a failed query is reported instead of an empty list.
+* **Weighted hybrid search uses `hybrid_alpha` 0.5 by default.** The old default ignored the keywords.
+* **`parents` follows your own edges** (`OWNS`, `CONTAINS`, `SUPERSEDES`) in collections that have some.
+* **The Go module is now `github.com/YARlabs/hyperspace-db/sdks/go/v4`**, so that `go get` can find it.
+  The old path never resolved.
+* **`HnswIndex::set_graph_engine`** and related methods are gone from the index library; no caller was left.
+* **SDK metrics**: `get_metrics()` / `getMetrics()` return `total_collections`, `total_vectors`,
+  `total_memory_mb` and `qps`, the values that the server sends.
+
+### Added
+* **Backups of a running server**: `POST /api/admin/backups`, the dashboard, or every
+  `HS_BACKUP_INTERVAL_HOURS`. One collection can be restored under a new name, everything with
+  `hyperspace-server data restore`. `HS_BACKUP_KEY` encrypts them.
+* **Search along your own edges**: `graph_depth` and `graph_limit` in search requests and all SDKs
+  also return the points that edges reach from the results.
+* **Replication of graph edges**, and the lag of followers in `/metrics`, `GET /api/cluster/status`
+  and the dashboard.
+* **Dashboard**: backups, replication lag, adding and removing edges.
+  `GET /api/collections/{name}/graph/links?id=` lists the edges of a point.
+* **API keys per user and role**: `GET/POST /api/admin/keys`, `DELETE /api/admin/keys/{id}` with the
+  roles `admin`, `readwrite` and `readonly`. Changing `HYPERSPACE_API_KEY` now rotates the key.
+* **Replication with catch-up**: a follower gets a snapshot, then every change, and continues after
+  a disconnect. New: `HS_LEADER_API_KEY`, `HS_LEADER_CA`, `HS_REPLICATION_BUFFER_MB`.
+* **`plugin keygen` and `plugin pack --sign-key`** to sign plugin packages.
+* **Crash tests**: a writer process is killed at random moments and the data compared with what it
+  acknowledged, for every WAL mode, one and four shards and both engines.
+* **Settings**: `HS_BIND_ADDR`, `HS_SEAL_MIN_VECTORS`, `HS_IDLE_TIMEOUT_SEC=0` (never unload),
+  `RUST_LOG`.
+* **Connected parallel HNSW builder (`HnswIndex::index_nodes_parallel`)**: combines a 64-node
+  sequential warmup, atomic `(max_layer, entry_point)` CAS promotion (`entry_state: AtomicU64`),
+  multi-threaded `index_node` execution, and a fast Layer-0 BFS connectivity repair pass
+  (`repair_disconnected_layer0`). Eliminates the 27–100+ disconnected components previously seen
+  under concurrent bulk indexing (always 1 connected component) and improves `Recall@10` at
+  `ef_search = 32` by `+0.7%..+1.1%`.
+* **NVMe Direct I/O auto-tiering for `ExactVectorStore`**: `HS_EXACT_STORE_MODE=auto|mmap|direct`
+  (default `auto`) uses a zero-allocation `available_ram_bytes()` / `fits_in_ram()` check (`<= 45%`
+  of RAM) when opening/rebuilding exact stores (`ExactVectorStore::open_with_hint`), spilling exact
+  `f32` rerank vectors to `DirectVectorStore` (`O_DIRECT` / `F_NOCACHE`) when datasets exceed RAM.
+  `DirectVectorStore` gains 64 KiB aligned `append_batch` writes (~5× faster NVMe ingest),
+  `put_at`, thread-local `AlignedBuffer` reuse, and multi-threaded `read_vectors_batch` on
+  non-`io_uring` platforms, plus `ExactVectorStore::get_batch`.
+* **Live `TriggerReconsolidation` (`Collection::reconsolidate`)**: replaces the placeholder stub
+  with real manifold-aware optimization (`MemoryReconsolidator` Riemannian SGD for `poincare`,
+  L2-normalized updates for `cosine`, hyperboloid projection for `lorentz`, and linear steps for
+  Euclidean) across up to 512 nearest nodes, syncing `ExactVectorStore` and relinking while
+  preserving node metadata.
+* **Forward metadata key interning (`KeyInterner`)**: interns repeated metadata field names as
+  `u32` IDs with `SmallVec` entries (`InternedMetaEntry`) in `MetadataIndex`, reducing per-node
+  forward-store RAM overhead.
+* **Process-wide ADSampling rotation cache**: `hyperspace-clustering` caches orthogonal rotation
+  matrices process-wide across `hierarchical` and `superkmeans` clustering runs.
+
+* **Upgrade and rollback**: `hyperspace-server data status` and `data rollback`.
+* **HTTP API**: typed metadata in inserts and payload updates, `HS_HTTP_MAX_BODY_MB` (default 64),
+  the gRPC port and audit level in `/api/status`. The audit log now records every change made
+  over HTTP, including keys and grants.
+* **Dashboard**: import of exported files, metadata editing that keeps types, "find similar", API
+  keys and usage, storage format.
+* **Embedding providers work in every image**: OpenAI, Cohere, Voyage and other remote APIs no longer need
+  the `embed` build. That build is only for models that run on the server.
+* **TypeScript SDK**: `updatePayload`, `scroll`, `count`, `healthCheck`, addresses with `http(s)://` and
+  `HYPERSPACE_HTTP_URL`. **Dart SDK** exports the types needed to create a collection. **Rust SDK**
+  exports its filters.
+* **`durability` for single writes** over HTTP.
+* **`scripts/check_docker_image.sh`** starts an image and checks it. CI builds the images and the dashboard.
+
+### Changed
+* **Shard storage**: each shard has its own log, and `state.json` is the atomic commit point of
+  checkpoints, sealing, rebuilds and compaction.
+* **Sealed chunks are all searched by default** (`HS_CHUNK_PROBE_K=0`): they follow insertion order,
+  so probing a few missed neighbors.
+* **Logs** go through `tracing` to stderr and can be filtered with `RUST_LOG`.
+* **Dependencies** updated; known vulnerabilities are checked in CI (`deny.toml`), the compiler is
+  pinned in `rust-toolchain.toml`.
+* **Parallel `Flush Worker` and `Semantic Compactor`**: `collection.rs` (`Flush Worker` and
+  `RebuildIndex`) and `semantic_compactor.rs` now share `HnswIndex::index_nodes_parallel`,
+  replacing single-threaded chunk indexing loops for 6–10× faster flush and compaction.
+* **Zero-barrier immutable `FlatLayer0Segment` + lookahead prefetch**: `FlatLayer0Segment` tracks
+  in-place mutations (`has_in_place_updates`) so immutable heap/mmap segments expose zero-barrier
+  neighbor slices (`neighbors_slice_if_immutable`), while `search_layer0_flat` prefetches the next
+  beam candidate's cache lines. Reverses the previous −9%..−13% QPS regression vs live
+  `Layer0Arena` into a **+1.1%..+7.0% QPS gain** across all tested metrics.
+* **Faster bounded matroid rerank**: `hyperspace-core/src/rerank.rs` optimizes candidate rerank
+  scoring and deduplication.
+
+### Fixed
+* **Data loss** after crashes and restarts in several configurations: logs dropped before their data
+  was saved, deleted or replaced points coming back, payloads and graph edges lost.
+* **Cross-tenant access** through crafted collection names, and event streams showing other tenants.
+* **SDKs sent texts and the database key to `the.yar.ink`** whenever server-side embedding failed.
+  The cloud is now used only with its own key (`YAR_API_KEY`, `CDE_API_KEY` or an `sk_` key) and only
+  when the server has no embedding engine; the database key is never sent there.
+* **Deleted points coming back and rewritten points getting lost** when multi-shard collections of
+  4.0 to 4.2 were reopened. Points deleted in 3.x may reappear: 3.x did not store deletes.
+* **Agent runs** were written to `./data` whatever `HS_DATA_DIR` said, and any user could overwrite
+  the run of another by its session id.
+* **`Scroll` with filters and an offset** counted the offset before the filter, so pages repeated points or
+  missed them.
+* **`GetPoints` and `Scroll` return typed metadata.** They left it empty and showed the internal
+  `__hs_typed__` keys instead.
+* **Python SDK**: the declared `protobuf` and `grpcio` versions are the ones that the generated code needs
+  (6.31.1 and 1.63); with older ones the import failed. `GoogleEmbedder` uses `google-genai`, because
+  `google-generativeai` does not work with them. Python 3.9 or later.
+* **Python and TypeScript SDK**: `get_edges` / `getEdges` read the edges of a point.
+* **TypeScript SDK**: a clean build includes the generated protocol files; `getPoints` returns typed metadata.
+* **Writes no longer stop for minutes under a constant load.** They slow down to the speed of the
+  indexer instead, which uses several cores while there is a backlog.
+* **Dart SDK**: `close()` never returned while an event stream was open.
+* **S3 storage** kept every chunk on the local disk, whatever `HS_MAX_LOCAL_CACHE_GB` said, gave up
+  on uploads that failed, and could take a broken download for a complete chunk. Objects of deleted
+  collections now go too.
+* **Dashboard** pages that showed invented values (stability, trust, plugin catalogue) or `0` for
+  idle collections and hidden metrics.
+* **Importer from other databases** (`dashboard/service`): did not start. It now copies collections
+  from Qdrant, Chroma, Pinecone, Weaviate, Milvus and another HyperspaceDB, and needs only Node.js.
+* **`verify-generation` over HTTP** ignored the configured embedding model, so its scores meant nothing.
+  It now uses the model, and says so in `details` when there is none.
+* **Python SDK**: nested filters, `get_metrics()` and the agent run calls failed; errors of HTTP calls
+  were ignored.
+* **`predict_momentum` and `get_trust_score`** (Python, TypeScript) failed for vectors with a length of 1
+  or more, that is for most embeddings. Without `curvature` they now treat these as Euclidean.
+* **Neighbors of a point** included the point itself.
+* **Sync handshake** compared against nothing when digests are off; it now answers with an error
+  (`HS_GOSSIP_ENABLED=true` turns them on).
+* **Cache settings** changed through the API had no effect.
+* **Failed embedding models** are reported in the log at startup instead of being skipped silently.
+* **Startup errors** such as an occupied port end the process with a non-zero exit code.
+* **Stale `FlatLayer0Segment` after `update_storage`**: `HnswIndex::update_storage` now clears
+  `self.flat_l0` when a vector is updated in place, preventing stale vector-byte reads (which
+  previously caused a −3.5% `Recall@10` drop after updates/reconsolidation).
+* **Atomic `(max_layer, entry_point)` promotion**: packed into a single `AtomicU64` CAS loop so
+  concurrent `index_node` threads can no longer overwrite a higher-level entry point with a
+  lower-level node.
+* **Wasserstein length-mismatch panic**: `hyperspace-core/src/wasserstein.rs` safely handles
+  mismatched slice lengths without panicking.
+
+### Removed
+* **Dead code cleanup**: removed unused `HypergraphIndex` (`hyperspace-core/src/hypergraph.rs`),
+  duplicate `hyperspace-core/src/fuzzy.rs` (client SDK retains `hyperspace-sdk/src/fuzzy.rs`),
+  unused `HnswIndex::optimize_as_sng`, 4 legacy WAL serialization helpers (`wal.rs`), 4 unused
+  `MetaRouter` helpers, and the unread `schema` field on `ShardedCollection`.
+
 ## [4.2.5] - 2026-11-19
 
 Performance & recall audit release. It removes per-query disk work on cold chunks, fixes

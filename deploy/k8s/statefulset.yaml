@@ -1,50 +1,185 @@
+# One leader that takes all writes, and read-only followers that copy it.
+#
+# Every pod has its own volume and its own data: raising `replicas` of the leader would give
+# independent, diverging databases. Scale `hyperspace-follower` instead. There is no automatic
+# failover: if the leader is lost for good, restart a follower with `--role leader`.
+#
+# Create the key first:
+#   kubectl create secret generic hyperspace-api-key --from-literal=key="$(openssl rand -hex 32)"
+#
+# Writes go to the service `hyperspace` (leader), reads may go to `hyperspace-read`.
+apiVersion: v1
+kind: Service
+metadata:
+  name: hyperspace
+spec:
+  selector:
+    app: hyperspace
+    role: leader
+  ports:
+    - name: grpc
+      port: 50051
+    - name: http
+      port: 50050
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: hyperspace-read
+spec:
+  selector:
+    app: hyperspace
+    role: follower
+  ports:
+    - name: grpc
+      port: 50051
+    - name: http
+      port: 50050
+---
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
   name: hyperspace
 spec:
-  serviceName: "hyperspace-headless"
-  replicas: 3
+  serviceName: hyperspace
+  replicas: 1
   selector:
     matchLabels:
       app: hyperspace
+      role: leader
   template:
     metadata:
       labels:
         app: hyperspace
+        role: leader
     spec:
+      # Snapshots are written on shutdown.
+      terminationGracePeriodSeconds: 120
       securityContext:
         fsGroup: 1001
         runAsUser: 1001
         runAsNonRoot: true
       containers:
         - name: db
-          image: glukhota/hyperspace-db:latest
+          image: glukhota/hyperspace-db:4.3.0
           env:
+            - name: HYPERSPACE_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: hyperspace-api-key
+                  key: key
             - name: HS_DATA_DIR
               value: "/app/data"
             - name: HS_HTTP_PORT
               value: "50050"
-            - name: HS_GRPC_PORT
+            - name: HS_PORT
               value: "50051"
-            - name: HS_V4_ENGINE
+            - name: HS_REPLICATION_ALLOWED
               value: "true"
           ports:
             - containerPort: 50051
               name: grpc
             - containerPort: 50050
               name: http
+          # Loading and log replay may take long; the other probes start afterwards.
+          startupProbe:
+            httpGet:
+              path: /health
+              port: 50050
+            periodSeconds: 5
+            failureThreshold: 360
           readinessProbe:
             httpGet:
               path: /health
               port: 50050
-            initialDelaySeconds: 2
             periodSeconds: 5
           livenessProbe:
             httpGet:
               path: /health
               port: 50050
-            initialDelaySeconds: 10
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: "1000m"
+              memory: "2Gi"
+            limits:
+              cpu: "4000m"
+              memory: "8Gi"
+          volumeMounts:
+            - name: data
+              mountPath: /app/data
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 100Gi
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: hyperspace-follower
+spec:
+  serviceName: hyperspace-read
+  replicas: 2
+  selector:
+    matchLabels:
+      app: hyperspace
+      role: follower
+  template:
+    metadata:
+      labels:
+        app: hyperspace
+        role: follower
+    spec:
+      terminationGracePeriodSeconds: 120
+      securityContext:
+        fsGroup: 1001
+        runAsUser: 1001
+        runAsNonRoot: true
+      containers:
+        - name: db
+          image: glukhota/hyperspace-db:4.3.0
+          command:
+            - hyperspace-server
+            - --role
+            - follower
+            - --leader
+            - http://hyperspace:50051
+          env:
+            - name: HYPERSPACE_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: hyperspace-api-key
+                  key: key
+            - name: HS_DATA_DIR
+              value: "/app/data"
+            - name: HS_HTTP_PORT
+              value: "50050"
+            - name: HS_PORT
+              value: "50051"
+          ports:
+            - containerPort: 50051
+              name: grpc
+            - containerPort: 50050
+              name: http
+          startupProbe:
+            httpGet:
+              path: /health
+              port: 50050
+            periodSeconds: 5
+            failureThreshold: 360
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 50050
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 50050
             periodSeconds: 15
           resources:
             requests:

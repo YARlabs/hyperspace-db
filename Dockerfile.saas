@@ -1,8 +1,8 @@
 # === Stage 1: UI Builder ===
-FROM node:slim AS ui-builder
+FROM --platform=$BUILDPLATFORM node:22-slim AS ui-builder
 WORKDIR /app/dashboard
 COPY dashboard/package*.json ./
-RUN npm install
+RUN npm ci
 COPY dashboard/ .
 RUN npm run build
 
@@ -20,7 +20,7 @@ RUN apt-get update && apt-get install -y \
     && rm -rf /var/lib/apt/lists/*
 
 # Install Rust nightly
-RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain nightly
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain nightly-2026-07-23
 ENV PATH="/root/.cargo/bin:${PATH}"
 
 WORKDIR /app
@@ -35,7 +35,7 @@ COPY --from=ui-builder /app/dashboard/dist ./dashboard/dist
 # Build Release: s3-tiering enabled, nightly-simd for AMD64 AVX2/AVX-512
 RUN --mount=type=cache,target=/root/.cargo/registry \
     --mount=type=cache,target=/root/.cargo/git \
-    cargo build --release \
+    cargo build --release --locked \
     -p hyperspace-server \
     -p hyperspace-cli \
     --no-default-features --features "nightly-simd s3-tiering"
@@ -46,11 +46,12 @@ RUN strip target/release/hyperspace-server \
 
 # === Stage 3: Runtime ===
 FROM ubuntu:24.04
-ARG VERSION=4.2.5
+ARG VERSION=4.3.0
 
 # Install runtime dependencies (lightweight SaaS profile without C++ / OpenMP runtimes)
-RUN apt-get update && apt-get install -y \
+RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
+    curl \
     openssl \
     && rm -rf /var/lib/apt/lists/*
 
@@ -68,8 +69,15 @@ RUN mkdir -p /app/data /app/plugins
 COPY --from=builder /app/plugins/plugins.toml.example /app/plugins/plugins.toml.example
 RUN cp /app/plugins/plugins.toml.example /app/plugins/plugins.toml
 
-# Install official ECO plugin directly from Hyperspace Hub during image build
-RUN hyperspace-server plugin install hs-eco --dir /app/plugins
+# The ECO plugin comes from Hyperspace Hub, whose packages must be signed by this key. Without the
+# key the image is built without the plugin.
+ARG HS_PLUGIN_TRUSTED_KEYS=""
+ENV HS_PLUGIN_TRUSTED_KEYS=${HS_PLUGIN_TRUSTED_KEYS}
+RUN if [ -n "$HS_PLUGIN_TRUSTED_KEYS" ]; then \
+        hyperspace-server plugin install hs-eco --dir /app/plugins; \
+    else \
+        echo "HS_PLUGIN_TRUSTED_KEYS is not set: building without the ECO plugin"; \
+    fi
 
 RUN chown -R hyperspace:hyperspace /app
 
@@ -88,5 +96,9 @@ LABEL profile=saas
 
 EXPOSE 50051
 EXPOSE 50050
+
+# An upgrade of old data or a long log replay may take a while before the first answer
+HEALTHCHECK --interval=15s --timeout=5s --start-period=30m \
+    CMD curl -fsS "http://127.0.0.1:${HS_HTTP_PORT:-50050}/health" || curl -fsSk "https://127.0.0.1:${HS_HTTP_PORT:-50050}/health"
 
 CMD ["hyperspace-server"]

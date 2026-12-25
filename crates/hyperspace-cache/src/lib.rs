@@ -69,6 +69,23 @@ pub struct CacheStats {
     pub estimated_memory_bytes: usize,
 }
 
+impl CacheStats {
+    /// Sums the caches of the shards of a collection; hit rates are averaged.
+    pub fn merge(all: &[Self]) -> Self {
+        let sum = |f: fn(&Self) -> usize| all.iter().map(f).sum();
+        let mean = |f: fn(&Self) -> f64| all.iter().map(f).sum::<f64>() / all.len().max(1) as f64;
+        Self {
+            l1_size: sum(|s| s.l1_size),
+            l2_index_size: sum(|s| s.l2_index_size),
+            l1_hit_rate: mean(|s| s.l1_hit_rate),
+            l2_hit_rate: mean(|s| s.l2_hit_rate),
+            tombstone_count: sum(|s| s.tombstone_count),
+            pending_rebuild: sum(|s| s.pending_rebuild),
+            estimated_memory_bytes: sum(|s| s.estimated_memory_bytes),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum CacheTier {
     L1Exact,

@@ -1,0 +1,8 @@
+# cargo deny check advisories
+[advisories]
+# Unmaintained crates are reported for direct dependencies only.
+unmaintained = "workspace"
+ignore = [
+    { id = "RUSTSEC-2026-0235", reason = "rkyv 0.7: snapshots are files the server wrote itself; 0.8 changes the snapshot format" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono: unmaintained, no known vulnerability" },
+]

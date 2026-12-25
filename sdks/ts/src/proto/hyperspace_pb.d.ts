@@ -858,6 +858,16 @@ export class SearchTextRequest extends jspb.Message {
     getEfSearch(): number | undefined;
     setEfSearch(value: number): SearchTextRequest;
 
+    hasGraphDepth(): boolean;
+    clearGraphDepth(): void;
+    getGraphDepth(): number | undefined;
+    setGraphDepth(value: number): SearchTextRequest;
+
+    hasGraphLimit(): boolean;
+    clearGraphLimit(): void;
+    getGraphLimit(): number | undefined;
+    setGraphLimit(value: number): SearchTextRequest;
+
     serializeBinary(): Uint8Array;
     toObject(includeInstance?: boolean): SearchTextRequest.AsObject;
     static toObject(includeInstance: boolean, msg: SearchTextRequest): SearchTextRequest.AsObject;
@@ -882,6 +892,8 @@ export namespace SearchTextRequest {
 
         componentWeightsMap: Array<[string, number]>,
         efSearch?: number,
+        graphDepth?: number,
+        graphLimit?: number,
     }
 }
 
@@ -1260,6 +1272,16 @@ export class SearchRequest extends jspb.Message {
     getEfSearch(): number | undefined;
     setEfSearch(value: number): SearchRequest;
 
+    hasGraphDepth(): boolean;
+    clearGraphDepth(): void;
+    getGraphDepth(): number | undefined;
+    setGraphDepth(value: number): SearchRequest;
+
+    hasGraphLimit(): boolean;
+    clearGraphLimit(): void;
+    getGraphLimit(): number | undefined;
+    setGraphLimit(value: number): SearchRequest;
+
     serializeBinary(): Uint8Array;
     toObject(includeInstance?: boolean): SearchRequest.AsObject;
     static toObject(includeInstance: boolean, msg: SearchRequest): SearchRequest.AsObject;
@@ -1289,6 +1311,8 @@ export namespace SearchRequest {
         useWave: boolean,
         vectorF32List: Array<number>,
         efSearch?: number,
+        graphDepth?: number,
+        graphLimit?: number,
     }
 }
 

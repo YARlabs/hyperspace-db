@@ -74,6 +74,7 @@ proptest! {
                 use_wave: false,
                 skip_metadata: false,
                 defer_rerank: false,
+                ..Default::default()
             };
             let results = index.search(vec, &empty_filter, &[], &search_params);
 

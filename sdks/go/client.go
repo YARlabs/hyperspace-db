@@ -13,7 +13,7 @@ import (
 	"strconv"
 	"strings"
 
-	pb "github.com/yarlabs/hyperspace-sdk-go/proto"
+	pb "github.com/YARlabs/hyperspace-db/sdks/go/v4/proto"
 	"golang.org/x/crypto/pbkdf2"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -354,6 +354,11 @@ type SearchParams struct {
 	RestartFactor    *float32
 	// EfSearch is the per-request HNSW beam width (server >= 4.2.5); 0 = collection default.
 	EfSearch uint32
+	// GraphDepth also returns the points that your edges connect to the hits within this
+	// many steps (at most 5); 0 = off.
+	GraphDepth uint32
+	// GraphLimit is the largest number of connected points; 0 = the server default (50).
+	GraphLimit uint32
 }
 
 // SearchOption tunes a single request of the positional search helpers
@@ -418,6 +423,14 @@ func (c *HyperspaceClient) buildSearchRequest(vector []float64, topK uint32, col
 		if params.EfSearch > 0 {
 			ef := params.EfSearch
 			req.EfSearch = &ef
+		}
+		if params.GraphDepth > 0 {
+			depth := params.GraphDepth
+			req.GraphDepth = &depth
+		}
+		if params.GraphLimit > 0 {
+			limit := params.GraphLimit
+			req.GraphLimit = &limit
 		}
 	}
 	return req

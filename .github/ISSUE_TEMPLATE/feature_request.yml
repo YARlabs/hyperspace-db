@@ -1,0 +1,14 @@
+name: Feature request
+description: Something you would like to do with HyperspaceDB
+labels: [enhancement]
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: What do you want to do?
+      description: Describe the goal, not only the solution.
+    validations: { required: true }
+  - type: textarea
+    id: today
+    attributes:
+      label: How do you do it today?

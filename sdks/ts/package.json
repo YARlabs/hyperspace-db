@@ -1,6 +1,6 @@
 {
   "name": "hyperspace-sdk-ts",
-  "version": "4.2.5",
+  "version": "4.3.0",
   "description": "Official TypeScript SDK for HyperspaceDB gRPC API",
   "main": "dist/client.js",
   "types": "dist/client.d.ts",
@@ -9,7 +9,8 @@
     "README.md"
   ],
   "scripts": {
-    "build": "tsc",
+    "build": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\" && tsc && node -e \"require('fs').cpSync('src/proto','dist/proto',{recursive:true})\"",
+    "prepack": "npm run build",
     "test": "ts-node test_request_options.ts"
   },
   "keywords": [

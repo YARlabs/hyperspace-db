@@ -1,0 +1,40 @@
+name: Bug report
+description: Something does not work as documented
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Security problem? Do not open an issue: see SECURITY.md. Remove API keys from logs before you paste them.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations: { required: true }
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: A curl command or a short script is best. Name the metric, dimension and quantization.
+    validations: { required: true }
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: "`GET /api/status` shows it. For SDKs, the package version."
+    validations: { required: true }
+  - type: dropdown
+    id: install
+    attributes:
+      label: Installation
+      options: [Docker image, Docker image -embed, Docker image -saas, Built from source, SDK only]
+    validations: { required: true }
+  - type: input
+    id: system
+    attributes:
+      label: Operating system and CPU
+  - type: textarea
+    id: logs
+    attributes:
+      label: Server log
+      render: text

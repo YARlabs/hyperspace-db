@@ -1,10 +1,11 @@
 [package]
 name = "hyperspace-pdk"
-version = "4.2.5"
+version = "4.3.0"
 edition = "2021"
 description = "Plugin Development Kit (PDK) and standard extension library for HyperspaceDB"
 
 [dependencies]
+tracing = { workspace = true }
 hyperspace-core = { path = "../hyperspace-core" }
 anyhow = "1.0"
 async-trait = "0.1"
@@ -13,16 +14,16 @@ hex = "0.4"
 hf-hub = { version = "0.3", optional = true }
 libloading = "0.8"
 ndarray = { version = "0.17", optional = true }
-ort = { version = "2.0.0-rc.12", features = ["download-binaries"], optional = true }
+ort = { version = "=2.0.0-rc.12", features = ["download-binaries"], optional = true }
 parking_lot = "0.12"
-reqwest = { version = "0.11", features = ["json"] }
+reqwest = { version = "0.12", features = ["json"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
 tar = "0.4"
 flate2 = "1.0"
 toml = "0.8"
-ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+ed25519-dalek = { version = "3" }
 tokio = { version = "1.0", features = ["full"] }
 
 tokenizers = { version = "0.22.2", features = ["onig"], optional = true }

@@ -11,6 +11,8 @@ pub struct WriteBufferEntry {
     pub vector: Vec<f64>,
     /// Shared with the indexer queue: inserting a vector no longer deep-copies its metadata.
     pub metadata: Arc<HashMap<String, String>>,
+    /// Write that put this version here; see [`WriteBuffer::remove_version`].
+    pub version: u64,
 }
 
 pub struct WriteBuffer {
@@ -41,6 +43,7 @@ impl WriteBuffer {
         user_id: u32,
         vector: Vec<f64>,
         metadata: Arc<HashMap<String, String>>,
+        version: u64,
     ) {
         self.user_to_internal.insert(user_id, internal_id);
         if self
@@ -51,6 +54,7 @@ impl WriteBuffer {
                     user_id,
                     vector,
                     metadata,
+                    version,
                 },
             )
             .is_none()
@@ -62,6 +66,18 @@ impl WriteBuffer {
     /// Removal when indexing is completed or failed
     pub fn remove(&self, internal_id: u32) {
         if let Some((_, entry)) = self.entries.remove(&internal_id) {
+            self.user_to_internal.remove(&entry.user_id);
+            self.count.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Removal once the write `version` is linked into the graph. A newer version of the
+    /// same point stays: its own indexing run is still queued.
+    pub fn remove_version(&self, internal_id: u32, version: u64) {
+        if let Some((_, entry)) = self
+            .entries
+            .remove_if(&internal_id, |_, e| e.version == version)
+        {
             self.user_to_internal.remove(&entry.user_id);
             self.count.fetch_sub(1, Ordering::Relaxed);
         }
@@ -85,16 +101,6 @@ impl WriteBuffer {
             }
         }
         None
-    }
-
-    /// O(1) metadata lookup by internal_id across in-memory write buffer entries.
-    pub fn get_metadata_by_internal_id(
-        &self,
-        internal_id: u32,
-    ) -> Option<Arc<HashMap<String, String>>> {
-        self.entries
-            .get(&internal_id)
-            .map(|e| Arc::clone(&e.metadata))
     }
 
     /// Update payload metadata for an entry in the write buffer if present.
@@ -228,12 +234,19 @@ mod tests {
 
         let mut meta = HashMap::new();
         meta.insert("tag".to_string(), "v1".to_string());
-        wb.insert(1, 100, vec![1.0, 2.0], Arc::new(meta));
+        wb.insert(1, 100, vec![1.0, 2.0], Arc::new(meta), 1);
 
         assert_eq!(wb.size(), 1);
         assert!(!wb.is_empty());
 
-        wb.remove(1);
+        wb.insert(1, 100, vec![3.0, 4.0], Arc::new(HashMap::new()), 2);
+        wb.remove_version(1, 1);
+        assert_eq!(
+            wb.size(),
+            1,
+            "the newer version is still waiting for the indexer"
+        );
+        wb.remove_version(1, 2);
         assert_eq!(wb.size(), 0);
         assert!(wb.is_empty());
     }
@@ -243,11 +256,11 @@ mod tests {
         let wb = WriteBuffer::new();
         let mut meta1 = HashMap::new();
         meta1.insert("tag".to_string(), "a".to_string());
-        wb.insert(1, 101, vec![1.0, 0.0], Arc::new(meta1));
+        wb.insert(1, 101, vec![1.0, 0.0], Arc::new(meta1), 1);
 
         let mut meta2 = HashMap::new();
         meta2.insert("tag".to_string(), "b".to_string());
-        wb.insert(2, 102, vec![0.0, 1.0], Arc::new(meta2));
+        wb.insert(2, 102, vec![0.0, 1.0], Arc::new(meta2), 2);
 
         let query = vec![1.0, 0.5];
         let filters = HashMap::new();

@@ -8,12 +8,81 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 #[cfg(unix)]
-use std::os::unix::fs::FileExt;
-#[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 
 /// Standard NVMe / Direct I/O hardware alignment boundary (4096 bytes).
 pub const DIRECT_IO_ALIGNMENT: usize = 4096;
+
+/// RAM that can be used without swapping, in bytes: free plus reclaimable memory of the
+/// machine, capped by what the container (cgroup) still allows. `None` when unknown.
+#[must_use]
+pub fn available_ram_bytes() -> Option<u64> {
+    let machine = machine_available_ram();
+    match (machine, cgroup_available_ram()) {
+        (Some(m), Some(c)) => Some(m.min(c)),
+        (m, c) => m.or(c),
+    }
+}
+
+/// Memory limit of the container (cgroup v2, then v1); `None` when unlimited.
+#[must_use]
+pub fn cgroup_memory_limit() -> Option<u64> {
+    let read = |p: &str| std::fs::read_to_string(p).ok()?.trim().parse::<u64>().ok();
+    read("/sys/fs/cgroup/memory.max")
+        .or_else(|| read("/sys/fs/cgroup/memory/memory.limit_in_bytes"))
+        // v1 reports "unlimited" as a huge page-aligned number.
+        .filter(|&limit| limit < 1 << 60)
+}
+
+fn cgroup_available_ram() -> Option<u64> {
+    let limit = cgroup_memory_limit()?;
+    let read = |p: &str| std::fs::read_to_string(p).ok()?.trim().parse::<u64>().ok();
+    let used = read("/sys/fs/cgroup/memory.current")
+        .or_else(|| read("/sys/fs/cgroup/memory/memory.usage_in_bytes"))?;
+    Some(limit.saturating_sub(used))
+}
+
+#[cfg(target_os = "macos")]
+fn sysctl_u64(name: &std::ffi::CStr) -> Option<u64> {
+    let mut value: u64 = 0;
+    let mut len = std::mem::size_of::<u64>();
+    // SAFETY: `value` is 8 bytes and `len` says so; the kernel writes at most `len` bytes
+    // (4 for the 32-bit counters, which zero-extends on little-endian Macs).
+    let rc = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            (&raw mut value).cast::<libc::c_void>(),
+            &raw mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (rc == 0).then_some(value)
+}
+
+#[cfg(target_os = "macos")]
+fn machine_available_ram() -> Option<u64> {
+    let total = sysctl_u64(c"hw.memsize").filter(|&t| t > 0)?;
+    let page = sysctl_u64(c"hw.pagesize")?;
+    let free = sysctl_u64(c"vm.page_free_count")?;
+    // File-backed and purgeable pages are reclaimed without swapping.
+    let cached = sysctl_u64(c"vm.page_pageable_external_count").unwrap_or(0);
+    let purgeable = sysctl_u64(c"vm.page_purgeable_count").unwrap_or(0);
+    Some(((free + cached + purgeable) * page).min(total))
+}
+
+#[cfg(target_os = "linux")]
+fn machine_available_ram() -> Option<u64> {
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = info.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?;
+    let kb = line.split_whitespace().next()?.parse::<u64>().ok()?;
+    Some(kb * 1024)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn machine_available_ram() -> Option<u64> {
+    None
+}
 
 /// A heap-allocated byte buffer aligned to the Direct I/O boundary (4096 bytes).
 pub struct AlignedBuffer {
@@ -159,8 +228,10 @@ impl DirectFile {
 
         #[cfg(not(target_os = "linux"))]
         let file = options.open(path)?;
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
         let mut is_direct = false;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let is_direct = false;
 
         #[cfg(all(target_os = "macos", unix))]
         {
@@ -197,29 +268,22 @@ impl DirectFile {
     pub fn read_aligned_at(&self, offset: u64, buf: &mut AlignedBuffer) -> io::Result<()> {
         #[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
         {
-            if let Err(e) = self.file.read_exact_at(buf.as_mut_slice(), offset) {
+            if let Err(e) = crate::pos_io::read_exact_at(&self.file, buf.as_mut_slice(), offset) {
                 if e.raw_os_error() == Some(libc::EINVAL) {
                     let fd = self.file.as_raw_fd();
                     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
                     if flags != -1 {
                         let _ = unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_DIRECT) };
                     }
-                    return self.file.read_exact_at(buf.as_mut_slice(), offset);
+                    return crate::pos_io::read_exact_at(&self.file, buf.as_mut_slice(), offset);
                 }
                 return Err(e);
             }
             Ok(())
         }
-        #[cfg(all(unix, not(target_os = "linux")))]
+        #[cfg(not(target_os = "linux"))]
         {
-            self.file.read_exact_at(buf.as_mut_slice(), offset)
-        }
-        #[cfg(not(unix))]
-        {
-            use std::io::Read;
-            let mut f = &self.file;
-            f.seek(SeekFrom::Start(offset))?;
-            f.read_exact(buf.as_mut_slice())
+            crate::pos_io::read_exact_at(&self.file, buf.as_mut_slice(), offset)
         }
     }
 
@@ -227,29 +291,22 @@ impl DirectFile {
     pub fn write_aligned_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
         #[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
         {
-            if let Err(e) = self.file.write_all_at(buf, offset) {
+            if let Err(e) = crate::pos_io::write_all_at(&self.file, buf, offset) {
                 if e.raw_os_error() == Some(libc::EINVAL) {
                     let fd = self.file.as_raw_fd();
                     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
                     if flags != -1 {
                         let _ = unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_DIRECT) };
                     }
-                    return self.file.write_all_at(buf, offset);
+                    return crate::pos_io::write_all_at(&self.file, buf, offset);
                 }
                 return Err(e);
             }
             Ok(())
         }
-        #[cfg(all(unix, not(target_os = "linux")))]
+        #[cfg(not(target_os = "linux"))]
         {
-            self.file.write_all_at(buf, offset)
-        }
-        #[cfg(not(unix))]
-        {
-            use std::io::Write;
-            let mut f = &self.file;
-            f.seek(SeekFrom::Start(offset))?;
-            f.write_all(buf)
+            crate::pos_io::write_all_at(&self.file, buf, offset)
         }
     }
 
@@ -264,6 +321,11 @@ impl DirectFile {
     pub fn sync_all(&self) -> io::Result<()> {
         self.file.sync_all()
     }
+}
+
+#[allow(clippy::needless_pass_by_value)] // used as a `map_err` callback
+fn read_failed(e: io::Error) -> String {
+    format!("Direct I/O batch read failed: {e}")
 }
 
 /// Chunk segment for Direct I/O vector storage.
@@ -290,6 +352,7 @@ pub struct DirectVectorStore {
 
 impl DirectVectorStore {
     const VECTORS_PER_SEGMENT: usize = 32768; // 32K vectors per segment chunk
+    const BATCH_BUF_BYTES: usize = 64 * 1024;
 
     pub fn new(base_path: &Path, element_size: usize) -> io::Result<Self> {
         if !base_path.exists() {
@@ -358,6 +421,24 @@ impl DirectVectorStore {
     }
 
     #[inline]
+    pub fn segment_count(&self) -> usize {
+        self.segments.load().len()
+    }
+
+    /// Fsyncs every segment.
+    pub fn sync(&self) -> io::Result<()> {
+        for segment in self.segments.load().iter() {
+            segment.file.sync_all()?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub const fn vectors_per_segment() -> usize {
+        Self::VECTORS_PER_SEGMENT
+    }
+
+    #[inline]
     pub fn is_direct_io(&self) -> bool {
         self.direct_io_enabled
     }
@@ -393,7 +474,11 @@ impl DirectVectorStore {
 
         let mut aligned_buf = AlignedBuffer::new(blocks_len);
         // Pre-read existing block contents if partially populated
-        let _ = segment.file.read_aligned_at(block_offset, &mut aligned_buf);
+        // The block holds neighbouring vectors: never write it back after a failed read.
+        segment
+            .file
+            .read_aligned_at(block_offset, &mut aligned_buf)
+            .map_err(|e| format!("Direct I/O read failed at offset {block_offset}: {e}"))?;
 
         aligned_buf[in_block_offset..in_block_offset + self.element_size]
             .copy_from_slice(vector_bytes);
@@ -407,7 +492,163 @@ impl DirectVectorStore {
         Ok(id as u32)
     }
 
-    /// Reads a vector by ID using direct aligned buffer read.
+    /// Writes a vector at an arbitrary `id` (growing segments on demand if needed).
+    pub fn put_at(&self, id: u32, vector_bytes: &[u8]) -> Result<(), String> {
+        if vector_bytes.len() != self.element_size {
+            return Err(format!(
+                "Vector size mismatch: {} vs {}",
+                vector_bytes.len(),
+                self.element_size
+            ));
+        }
+        let id_val = id as usize;
+        let segment_idx = id_val / Self::VECTORS_PER_SEGMENT;
+        let local_idx = id_val % Self::VECTORS_PER_SEGMENT;
+
+        self.ensure_segment(segment_idx)?;
+        let _guard = self.append_lock.lock();
+
+        let segs = self.segments.load();
+        let segment = &segs[segment_idx];
+        let offset = (local_idx * self.stride) as u64;
+        let block_offset = offset & !(DIRECT_IO_ALIGNMENT as u64 - 1);
+        let in_block_offset = (offset - block_offset) as usize;
+        let span = in_block_offset + self.element_size;
+        let blocks_len = span.div_ceil(DIRECT_IO_ALIGNMENT) * DIRECT_IO_ALIGNMENT;
+
+        let mut aligned_buf = AlignedBuffer::new(blocks_len);
+        // The block holds neighbouring vectors: never write it back after a failed read.
+        segment
+            .file
+            .read_aligned_at(block_offset, &mut aligned_buf)
+            .map_err(|e| format!("Direct I/O read failed at offset {block_offset}: {e}"))?;
+        aligned_buf[in_block_offset..in_block_offset + self.element_size]
+            .copy_from_slice(vector_bytes);
+
+        segment
+            .file
+            .write_aligned_at(block_offset, &aligned_buf)
+            .map_err(|e| format!("Direct I/O write failed at offset {block_offset}: {e}"))?;
+
+        self.count.fetch_max(id_val + 1, Ordering::AcqRel);
+        Ok(())
+    }
+
+    /// Appends a batch of vectors using 64 KiB aligned block writes (eliminating per-vector
+    /// 4 KiB read-modify-write overhead). Returns the starting `u32` ID.
+    pub fn append_batch(&self, vectors: &[&[u8]]) -> Result<u32, String> {
+        if vectors.is_empty() {
+            return Ok(self.count.load(Ordering::Relaxed) as u32);
+        }
+        for v in vectors {
+            if v.len() != self.element_size {
+                return Err(format!(
+                    "Vector size mismatch: {} vs {}",
+                    v.len(),
+                    self.element_size
+                ));
+            }
+        }
+
+        let first_id = self.count.fetch_add(vectors.len(), Ordering::SeqCst);
+        let last_seg = (first_id + vectors.len() - 1) / Self::VECTORS_PER_SEGMENT;
+        self.ensure_segment(last_seg)?;
+
+        let _guard = self.append_lock.lock();
+        let segs = self.segments.load();
+        let mut buf = AlignedBuffer::new(Self::BATCH_BUF_BYTES);
+        let mut blk_buf = AlignedBuffer::new(DIRECT_IO_ALIGNMENT);
+
+        let mut cursor = 0usize;
+        while cursor < vectors.len() {
+            let gid = first_id + cursor;
+            let seg_idx = gid / Self::VECTORS_PER_SEGMENT;
+            let local_start = gid % Self::VECTORS_PER_SEGMENT;
+            let seg_avail = Self::VECTORS_PER_SEGMENT - local_start;
+            let take = (vectors.len() - cursor).min(seg_avail);
+            let segment = &segs[seg_idx];
+
+            let mut seg_pos = 0usize;
+            while seg_pos < take {
+                let start_off = ((local_start + seg_pos) * self.stride) as u64;
+                let win_start = start_off & !(DIRECT_IO_ALIGNMENT as u64 - 1);
+                let max_win_end = win_start + Self::BATCH_BUF_BYTES as u64;
+
+                let mut batch_end = seg_pos;
+                while batch_end < take {
+                    let v_end =
+                        ((local_start + batch_end) * self.stride + self.element_size) as u64;
+                    if v_end > max_win_end {
+                        break;
+                    }
+                    batch_end += 1;
+                }
+                if batch_end == seg_pos {
+                    // Single vector larger than 64 KiB: fallback to per-vector aligned write
+                    let v = vectors[cursor + seg_pos];
+                    let in_blk = (start_off - win_start) as usize;
+                    let blks = (in_blk + self.element_size).div_ceil(DIRECT_IO_ALIGNMENT)
+                        * DIRECT_IO_ALIGNMENT;
+                    let mut single = AlignedBuffer::new(blks);
+                    segment
+                        .file
+                        .read_aligned_at(win_start, &mut single)
+                        .map_err(read_failed)?;
+                    single[in_blk..in_blk + self.element_size].copy_from_slice(v);
+                    segment
+                        .file
+                        .write_aligned_at(win_start, &single)
+                        .map_err(|e| format!("Direct I/O batch write failed: {e}"))?;
+                    seg_pos += 1;
+                    continue;
+                }
+
+                let end_off =
+                    ((local_start + batch_end - 1) * self.stride + self.element_size) as u64;
+                let win_end =
+                    (end_off + DIRECT_IO_ALIGNMENT as u64 - 1) & !(DIRECT_IO_ALIGNMENT as u64 - 1);
+                let win_len = (win_end - win_start) as usize;
+                let dst = &mut buf.as_mut_slice()[..win_len];
+                dst.fill(0);
+
+                // The first and last blocks may hold vectors outside this batch.
+                if start_off > win_start || win_len == DIRECT_IO_ALIGNMENT {
+                    segment
+                        .file
+                        .read_aligned_at(win_start, &mut blk_buf)
+                        .map_err(read_failed)?;
+                    dst[..DIRECT_IO_ALIGNMENT]
+                        .copy_from_slice(&blk_buf.as_slice()[..DIRECT_IO_ALIGNMENT]);
+                }
+                if end_off < win_end && win_len > DIRECT_IO_ALIGNMENT {
+                    let tail_off = win_end - DIRECT_IO_ALIGNMENT as u64;
+                    segment
+                        .file
+                        .read_aligned_at(tail_off, &mut blk_buf)
+                        .map_err(read_failed)?;
+                    dst[win_len - DIRECT_IO_ALIGNMENT..]
+                        .copy_from_slice(&blk_buf.as_slice()[..DIRECT_IO_ALIGNMENT]);
+                }
+
+                for k in seg_pos..batch_end {
+                    let off = ((local_start + k) * self.stride) as u64 - win_start;
+                    let uoff = off as usize;
+                    dst[uoff..uoff + self.element_size].copy_from_slice(vectors[cursor + k]);
+                }
+
+                segment
+                    .file
+                    .write_aligned_at(win_start, dst)
+                    .map_err(|e| format!("Direct I/O batch write failed: {e}"))?;
+                seg_pos = batch_end;
+            }
+            cursor += take;
+        }
+
+        Ok(first_id as u32)
+    }
+
+    /// Reads a vector by ID using direct aligned buffer read (reusing thread-local buffer).
     pub fn read_vector(&self, id: u32, out: &mut [u8]) -> Result<(), String> {
         let id_val = id as usize;
         let segment_idx = id_val / Self::VECTORS_PER_SEGMENT;
@@ -424,16 +665,31 @@ impl DirectVectorStore {
         // Position of the 4KB block containing this vector
         let block_offset = offset & !(DIRECT_IO_ALIGNMENT as u64 - 1);
         let in_block_offset = (offset - block_offset) as usize;
+        let needed = self.stride + DIRECT_IO_ALIGNMENT;
 
-        let mut aligned_buf = AlignedBuffer::new(self.stride + DIRECT_IO_ALIGNMENT);
-        segment
-            .file
-            .read_aligned_at(block_offset, &mut aligned_buf)
-            .map_err(|e| format!("Direct I/O read failed at offset {block_offset}: {e}"))?;
+        std::thread_local! {
+            static READ_BUF: std::cell::RefCell<Option<AlignedBuffer>> =
+                const { std::cell::RefCell::new(None) };
+        }
 
-        let end = (in_block_offset + self.element_size).min(aligned_buf.len());
-        out.copy_from_slice(&aligned_buf[in_block_offset..end]);
-        Ok(())
+        READ_BUF.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let buf = match slot.as_mut() {
+                Some(b) if b.len() >= needed => b,
+                _ => {
+                    *slot = Some(AlignedBuffer::new(needed));
+                    slot.as_mut().unwrap()
+                }
+            };
+            segment
+                .file
+                .read_aligned_at(block_offset, buf)
+                .map_err(|e| format!("Direct I/O read failed at offset {block_offset}: {e}"))?;
+
+            let end = (in_block_offset + self.element_size).min(buf.len());
+            out.copy_from_slice(&buf[in_block_offset..end]);
+            Ok(())
+        })
     }
 
     /// Reads many vectors at once into `out` (`out.len() == ids.len() * element_size`,
@@ -455,6 +711,35 @@ impl DirectVectorStore {
             && crate::uring_io::io_uring_active()
             && self.read_vectors_batch_uring(ids, out).is_ok()
         {
+            return Ok(());
+        }
+        if ids.len() >= 8 {
+            let threads = (ids.len() / 4).clamp(2, 4);
+            let chunk_items = ids.len().div_ceil(threads);
+            let first_err: Mutex<Option<String>> = Mutex::new(None);
+            std::thread::scope(|s| {
+                for (id_chunk, out_chunk) in ids
+                    .chunks(chunk_items)
+                    .zip(out.chunks_mut(chunk_items * es))
+                {
+                    s.spawn(|| {
+                        for (i, &id) in id_chunk.iter().enumerate() {
+                            if let Err(e) =
+                                self.read_vector(id, &mut out_chunk[i * es..(i + 1) * es])
+                            {
+                                let mut g = first_err.lock();
+                                if g.is_none() {
+                                    *g = Some(e);
+                                }
+                                return;
+                            }
+                        }
+                    });
+                }
+            });
+            if let Some(err) = first_err.into_inner() {
+                return Err(err);
+            }
             return Ok(());
         }
         for (i, &id) in ids.iter().enumerate() {
@@ -618,5 +903,43 @@ mod tests {
         }
         let mut bad = vec![0u8; element_size];
         assert!(store.read_vectors_batch(&[1_000_000], &mut bad).is_err());
+    }
+
+    #[test]
+    fn test_append_batch_put_at_and_parallel_read_batch() {
+        let dir = tempdir().unwrap();
+        let element_size = 3076; // 768 * 4 + 4
+        let store = DirectVectorStore::new(dir.path(), element_size).unwrap();
+
+        let vecs: Vec<Vec<u8>> = (0..64u32)
+            .map(|i| {
+                (0..element_size)
+                    .map(|j| ((i as usize * 13 + j) % 251) as u8)
+                    .collect()
+            })
+            .collect();
+        let refs: Vec<&[u8]> = vecs.iter().map(Vec::as_slice).collect();
+        let first_id = store.append_batch(&refs).unwrap();
+        assert_eq!(first_id, 0);
+        assert_eq!(store.count(), 64);
+
+        // Sparse put_at beyond current segment
+        let sparse = vec![0xABu8; element_size];
+        store.put_at(33_000, &sparse).unwrap();
+        assert_eq!(store.segment_count(), 2);
+
+        let ids: Vec<u32> = (0..40u32).rev().collect();
+        let mut out = vec![0u8; ids.len() * element_size];
+        store.read_vectors_batch(&ids, &mut out).unwrap();
+        for (i, &id) in ids.iter().enumerate() {
+            assert_eq!(
+                &out[i * element_size..(i + 1) * element_size],
+                &vecs[id as usize][..]
+            );
+        }
+
+        let mut sparse_out = vec![0u8; element_size];
+        store.read_vector(33_000, &mut sparse_out).unwrap();
+        assert_eq!(sparse_out, sparse);
     }
 }

@@ -5,6 +5,49 @@ import { Badge } from "@/components/ui/badge"
 import { Network, ArrowDown, Activity, Clock, Box, ShieldCheck, Globe, Database, Router, CheckCircle2, XCircle } from "lucide-react"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 
+interface FollowerStatus {
+    address: string
+    state: "synchronizing" | "following"
+    changes_behind: number
+    connected_secs: number
+}
+
+interface OwnStatus {
+    state: "connecting" | "synchronizing" | "following"
+    error: string | null
+    changes_behind: number
+    /** Since this node had everything the leader had; null before the first time. */
+    seconds_behind: number | null
+    last_contact_secs: number | null
+}
+
+const duration = (secs: number) =>
+    secs < 60 ? `${secs} s` : secs < 3600 ? `${Math.floor(secs / 60)} min` : `${Math.floor(secs / 3600)} h ${Math.floor((secs % 3600) / 60)} min`
+
+function OwnLag({ status }: { status: OwnStatus }) {
+    const current = status.state === "following" && status.changes_behind === 0 && status.seconds_behind === 0
+    return (
+        <Card className={current ? "border-primary/10 shadow-sm" : "border-amber-500/40 shadow-sm"}>
+            <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+                <CardTitle className="text-sm font-medium">Behind the Leader</CardTitle>
+                <Box className="h-4 w-4 text-muted-foreground" />
+            </CardHeader>
+            <CardContent>
+                <div className="text-2xl font-bold">
+                    {current ? "Up to date" : status.seconds_behind === null ? "Not synchronized yet" : duration(status.seconds_behind)}
+                </div>
+                <p className="text-xs text-muted-foreground">
+                    {status.state === "synchronizing"
+                        ? "Receiving a full copy"
+                        : status.state === "connecting" ? "No connection to the leader" : `${status.changes_behind.toLocaleString()} changes missing`}
+                    {status.last_contact_secs !== null && `, last message ${duration(status.last_contact_secs)} ago`}
+                </p>
+                {status.error && <p className="mt-1 break-words text-xs text-destructive">{status.error}</p>}
+            </CardContent>
+        </Card>
+    )
+}
+
 export function NodesPage() {
     const { data: cluster, isLoading: clusterLoading } = useQuery({
         queryKey: ['cluster'],
@@ -21,6 +64,9 @@ export function NodesPage() {
     if ((clusterLoading && !cluster) || (swarmLoading && !swarm)) {
         return <div className="p-8 text-center text-muted-foreground animate-pulse">Scanning topological space...</div>
     }
+
+    const followers: FollowerStatus[] = cluster?.followers ?? []
+    const maxBehind = Math.max(0, ...followers.map((f) => f.changes_behind))
 
     return (
         <div className="space-y-6 fade-in h-[calc(100vh-100px)] flex flex-col">
@@ -63,20 +109,24 @@ export function NodesPage() {
                         <p className="text-xs text-muted-foreground">Lamport Timestamp</p>
                     </CardContent>
                 </Card>
-                <Card className="border-primary/10 shadow-sm">
-                    <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-                        <CardTitle className="text-sm font-medium">Connected Peers</CardTitle>
-                        <Box className="h-4 w-4 text-muted-foreground" />
-                    </CardHeader>
-                    <CardContent>
-                        <div className="text-2xl font-bold">{cluster?.downstream_peers?.length || 0}</div>
-                        <p className="text-xs text-muted-foreground">Active Replicas</p>
-                    </CardContent>
-                </Card>
+                {cluster?.replication ? <OwnLag status={cluster.replication} /> : (
+                    <Card className="border-primary/10 shadow-sm">
+                        <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+                            <CardTitle className="text-sm font-medium">Connected Followers</CardTitle>
+                            <Box className="h-4 w-4 text-muted-foreground" />
+                        </CardHeader>
+                        <CardContent>
+                            <div className="text-2xl font-bold">{followers.length}</div>
+                            <p className="text-xs text-muted-foreground">
+                                {followers.length === 0 ? "None" : maxBehind === 0 ? "All have every change" : `Up to ${maxBehind.toLocaleString()} changes behind`}
+                            </p>
+                        </CardContent>
+                    </Card>
+                )}
             </div>
 
             {/* Tabs for Replication vs Swarm Gossip */}
-            <Tabs defaultValue="swarm" className="flex-1 flex flex-col">
+            <Tabs defaultValue={cluster?.replication || followers.length > 0 ? "replication" : "swarm"} className="flex-1 flex flex-col">
                 <TabsList className="grid w-full max-w-[400px] grid-cols-2 mb-4 shrink-0">
                     <TabsTrigger value="swarm" className="flex items-center gap-2">
                         <Globe className="h-4 w-4" /> Gossip Swarm
@@ -115,7 +165,7 @@ export function NodesPage() {
 
                             {!swarm?.gossip_enabled && (
                                 <div className="p-4 border border-dashed border-orange-500/50 bg-orange-500/10 rounded-lg text-orange-400 text-xs">
-                                    Gossip is disabled. Set <code>HS_GOSSIP_PEERS</code> or <code>HS_GOSSIP_PORT</code> to enable the decentralized swarm.
+                                    Gossip is disabled. Set <code>HS_GOSSIP_ENABLED=true</code> and <code>HS_GOSSIP_PEERS</code> to enable the decentralized swarm.
                                 </div>
                             )}
                         </div>
@@ -193,7 +243,7 @@ export function NodesPage() {
                     </div>
                 </TabsContent>
 
-                {/* Legacy Replication Tree Tab */}
+                {/* Leader and followers */}
                 <TabsContent value="replication" className="flex-1 mt-0">
                     <Card className="flex flex-col items-center justify-center min-h-[400px] bg-muted/5 relative overflow-hidden border-2 border-dashed h-full">
                         {/* Background Grid - CSS Only */}
@@ -213,7 +263,7 @@ export function NodesPage() {
                                     <h2 className="text-xl font-bold">Replication Distribution</h2>
                                 </div>
                                 <div className="flex items-center gap-2">
-                                    {swarm?.replication_enabled ? (
+                                    {swarm?.replication_enabled || cluster?.role === 'Follower' ? (
                                         <Badge variant="default" className="bg-green-500/10 text-green-500 border-green-500/20">
                                             <CheckCircle2 className="w-3 h-3 mr-1" /> Active
                                         </Badge>
@@ -223,7 +273,7 @@ export function NodesPage() {
                                         </Badge>
                                     )}
                                 </div>
-                                {!swarm?.replication_enabled && (
+                                {!swarm?.replication_enabled && cluster?.role !== 'Follower' && (
                                     <p className="text-xs text-red-400 max-w-md mx-auto bg-red-400/5 p-3 rounded-lg border border-red-400/10">
                                         Server-to-server replication exports are currently secured. 
                                         Followers cannot stream data from this node. 
@@ -263,31 +313,36 @@ export function NodesPage() {
                             </div>
 
                             {/* Downstream (Followers) */}
-                            {cluster?.role === 'Leader' && cluster?.downstream_peers?.length > 0 && (
+                            {cluster?.role === 'Leader' && followers.length > 0 && (
                                 <div className="flex flex-col items-center w-full animate-in fade-in slide-in-from-bottom-4 flex-1">
                                     <ArrowDown className="h-12 w-12 text-muted-foreground my-4 shrink-0" />
 
                                     {/* Scrollable Container for many followers */}
                                     <div className="w-full max-w-5xl overflow-y-auto max-h-[300px] p-4 rounded-xl bg-black/5 border border-black/5">
                                         <div className="flex flex-wrap gap-6 justify-center">
-                                            {cluster.downstream_peers.map((peer: string, i: number) => (
-                                                <div key={i} className="p-4 rounded-lg border border-border bg-card shadow-md flex items-center gap-3 w-[200px] hover:shadow-lg transition-shadow">
-                                                    <div className="h-3 w-3 rounded-full bg-green-500 shrink-0 animate-pulse"></div>
-                                                    <div className="flex flex-col overflow-hidden">
-                                                        <span className="text-xs font-bold text-nowrap">Follower #{i + 1}</span>
-                                                        <span className="text-[10px] font-mono text-muted-foreground truncate" title={peer}>{peer}</span>
+                                            {followers.map((f) => (
+                                                <div key={f.address} className="p-4 rounded-lg border border-border bg-card shadow-md flex items-center gap-3 w-[260px]">
+                                                    <div className={`h-3 w-3 rounded-full shrink-0 ${f.state === "following" && f.changes_behind === 0 ? "bg-green-500" : "bg-amber-500"}`}></div>
+                                                    <div className="flex flex-col overflow-hidden text-xs">
+                                                        <span className="font-mono font-bold truncate" title={f.address}>{f.address}</span>
+                                                        <span className="text-muted-foreground">
+                                                            {f.state === "synchronizing"
+                                                                ? "Receiving a full copy"
+                                                                : f.changes_behind === 0 ? "Has every change" : `${f.changes_behind.toLocaleString()} changes behind`}
+                                                        </span>
+                                                        <span className="text-muted-foreground">Connected for {duration(f.connected_secs)}</span>
                                                     </div>
                                                 </div>
                                             ))}
                                         </div>
                                     </div>
                                     <div className="text-xs text-muted-foreground mt-2">
-                                        {cluster.downstream_peers.length} active replicas connected
+                                        {followers.length} followers connected
                                     </div>
                                 </div>
                             )}
 
-                            {cluster?.role === 'Leader' && (!cluster?.downstream_peers || cluster?.downstream_peers.length === 0) && (
+                            {cluster?.role === 'Leader' && followers.length === 0 && (
                                 <div className="text-center text-muted-foreground text-sm mt-8 p-4 border border-dashed rounded-lg opacity-50">
                                     No active followers connected. <br />
                                     Start a follower node to see replication.

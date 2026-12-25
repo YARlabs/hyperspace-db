@@ -1,9 +1,10 @@
 [package]
 name = "hyperspace-store"
-version = "4.2.5"
+version = "4.3.0"
 edition = "2021"
 
 [dependencies]
+tracing = { workspace = true }
 memmap2 = { workspace = true, optional = true }
 byteorder = "1.5.0"
 parking_lot.workspace = true

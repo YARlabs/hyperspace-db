@@ -33,8 +33,10 @@
 #![allow(clippy::if_not_else)]
 #![allow(clippy::explicit_iter_loop)]
 
+pub mod dynamic;
 pub mod embed;
 pub mod package;
+pub use ed25519_dalek;
 pub mod shield;
 
 pub use embed::{
@@ -45,9 +47,9 @@ pub use package::{HspInstallResult, HspManifest, HspPackage, HspTarget};
 pub use shield::HsShieldPlugin;
 
 /// Version string of the Hyperspace Plugin Development Kit (`hyperspace-pdk`).
-pub const PDK_VERSION: &str = "4.2.0";
-/// Numeric ABI/API version checked when loading external dynamic plugins (`4.2.0` -> `40200`).
-pub const PDK_API_VERSION: u32 = 40200;
+pub const PDK_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Numeric ABI/API version checked when loading external dynamic plugins (`4.3.0` -> `40300`).
+pub const PDK_API_VERSION: u32 = 40300;
 
 pub type PluginPoint = InsertPoint;
 pub type PluginSearchContext = SearchContext;
@@ -335,6 +337,25 @@ macro_rules! hs_export_plugin {
         }
 
         #[cfg(not(feature = "builtin"))]
+        #[global_allocator]
+        static HS_PLUGIN_ALLOCATOR: $crate::dynamic::HostAllocator =
+            $crate::dynamic::HostAllocator::new();
+
+        /// Called first: from here on the plugin allocates in the server's heap.
+        #[cfg(not(feature = "builtin"))]
+        #[no_mangle]
+        pub extern "C" fn hs_pdk_init(heap: $crate::dynamic::Heap) -> bool {
+            HS_PLUGIN_ALLOCATOR.connect(heap)
+        }
+
+        #[cfg(not(feature = "builtin"))]
+        #[no_mangle]
+        pub extern "C" fn hs_pdk_build_id(buffer: *mut u8, capacity: usize) -> usize {
+            // SAFETY: the server passes a buffer of `capacity` bytes.
+            unsafe { $crate::dynamic::write_build_id(buffer, capacity) }
+        }
+
+        #[cfg(not(feature = "builtin"))]
         #[no_mangle]
         pub extern "C" fn hs_plugin_create() -> *mut ::std::boxed::Box<dyn $crate::HsPlugin> {
             let plugin: ::std::boxed::Box<dyn $crate::HsPlugin> =
@@ -350,8 +371,7 @@ struct RegisteredPluginEntry {
     source: String,
 }
 
-/// Safe proxy wrapper holding a raw pointer to a dynamic plugin instantiated by `hs_plugin_create()`.
-/// Prevents cross-allocator boundary deallocations when the host uses `tikv-jemallocator`.
+/// Holds a plugin instantiated by `hs_plugin_create()` together with its library.
 struct ExternalPluginWrapper {
     raw: *mut Box<dyn HsPlugin>,
     _lib: Arc<libloading::Library>,
@@ -422,6 +442,7 @@ pub struct PluginRegistry {
     hook_order: RwLock<Vec<String>>,
     loaded_libraries: RwLock<Vec<Arc<libloading::Library>>>,
     plugins_dir: RwLock<PathBuf>,
+    vectorizer: RwLock<Option<Arc<MultiVectorizer>>>,
 }
 
 impl Default for PluginRegistry {
@@ -439,6 +460,7 @@ impl PluginRegistry {
             hook_order: RwLock::new(Vec::new()),
             loaded_libraries: RwLock::new(Vec::new()),
             plugins_dir: RwLock::new(dir),
+            vectorizer: RwLock::new(None),
         }
     }
 
@@ -496,12 +518,18 @@ impl PluginRegistry {
     /// Attaches a configured `MultiVectorizer` (ONNX / HuggingFace Hub / Remote API)
     /// to the built-in `hs-embed` (`embed`) plugin while preserving its `enabled` state.
     pub fn set_embed_vectorizer(&self, vectorizer: Option<Arc<MultiVectorizer>>) {
+        self.vectorizer.write().clone_from(&vectorizer);
         let was_enabled = self.is_plugin_enabled("embed");
         self.register_with_source(
             Arc::new(HsEmbedPlugin::with_vectorizer(vectorizer)),
             "builtin",
             was_enabled,
         );
+    }
+
+    /// The embedding models of this server, if any are configured.
+    pub fn embed_vectorizer(&self) -> Option<Arc<MultiVectorizer>> {
+        self.vectorizer.read().clone()
     }
 
     /// Registers a plugin in the runtime registry as a built-in active plugin.
@@ -608,10 +636,11 @@ impl PluginRegistry {
             let plugin_api_ver = version_fn();
             if plugin_api_ver != PDK_API_VERSION {
                 return Err(format!(
-                    "ABI version mismatch for '{}': plugin has {plugin_api_ver}, host expects {PDK_API_VERSION}",
+                    "'{}' was built with PDK API {plugin_api_ver}, this server needs {PDK_API_VERSION}: rebuild the plugin",
                     path_ref.display()
                 ));
             }
+            dynamic::connect(&lib).map_err(|e| format!("'{}': {e}", path_ref.display()))?;
 
             let create_fn: libloading::Symbol<unsafe extern "C" fn() -> *mut Box<dyn HsPlugin>> =
                 lib.get(b"hs_plugin_create\0").map_err(|e| {
@@ -676,9 +705,7 @@ impl PluginRegistry {
                             loaded.push(manifest);
                         }
                         Err(e) => {
-                            if std::env::var("HYPERSPACE_DEBUG_PLUGINS").is_ok() {
-                                eprintln!("⚠️ [PluginRegistry] Skipping dynamic library candidate '{}': {e}", path.display());
-                            }
+                            tracing::warn!("Plugin not loaded: {e}");
                         }
                     }
                 }
@@ -710,7 +737,7 @@ impl PluginRegistry {
                                         }
                                         Err(e) => {
                                             if std::env::var("HYPERSPACE_DEBUG_PLUGINS").is_ok() {
-                                                eprintln!("⚠️ [PluginRegistry] Failed to load compiled cdylib '{}': {e}", cdylib_path.display());
+                                                tracing::warn!("⚠️ [PluginRegistry] Failed to load compiled cdylib '{}': {e}", cdylib_path.display());
                                             }
                                         }
                                     }

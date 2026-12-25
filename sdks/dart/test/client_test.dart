@@ -249,15 +249,19 @@ void main() {
           [pb.EventType.VECTOR_INSERTED, pb.EventType.VECTOR_DELETED],
           collection: collectionName);
 
-      expect(stream, isNotNull);
+      final inserted = stream.first;
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      await client.insert(77, [0.1, 0.1, 0.1, 0.1], collection: collectionName);
+      expect((await inserted).type, pb.EventType.VECTOR_INSERTED);
+      await client.delete(77, collection: collectionName);
 
       // 2. Monitor Metrics Stream
-      final metrics = client.getMetrics();
-      expect(metrics, isNotNull);
+      final metrics = await client.getMetrics().first;
+      expect(metrics.totalCollections.toInt(), greaterThan(0));
 
-      // 3. Replicate Stream
-      final replStream = client.replicate(0);
-      expect(replStream, isNotNull);
+      // 3. An open stream must not keep close() from returning
+      client.subscribeToEvents([pb.EventType.VECTOR_INSERTED]).listen((_) {},
+          onError: (_) {});
     });
 
     test('Admin & Configuration', () async {
@@ -298,8 +302,8 @@ void main() {
       expect(handshake.serverCount, isNotNull);
 
       // 2. Sync Pull Stream
-      final pull = client.syncPull(collectionName, [0, 1, 2]);
-      expect(pull, isNotNull);
+      final pull = await client.syncPull(collectionName, [0, 1, 2]).toList();
+      expect(pull, isList);
 
       // 3. Sync Push
       final pushStreamController = StreamController<pb.SyncVectorData>();

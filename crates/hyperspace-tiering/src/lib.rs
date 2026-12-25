@@ -31,21 +31,17 @@
 //! HS_S3_ACCESS_KEY=minioadmin
 //! HS_S3_SECRET_KEY=minioadmin
 //! HS_S3_PREFIX=v1/chunks                 # Object key prefix
-//! HS_MAX_LOCAL_CACHE_GB=10               # LRU cache limit (GB)
+//! HS_MAX_LOCAL_CACHE_GB=10               # Local copies of uploaded chunks (GB)
 //! HS_S3_MAX_RETRIES=3                    # Max retry attempts
 //! HS_S3_UPLOAD_CONCURRENCY=4             # Parallel upload slots
 //! ```
-
-#![allow(unknown_lints)]
-#![allow(clippy::assert_is_empty)]
-#![allow(clippy::needless_bool)]
 
 pub mod backend;
 pub mod config;
 pub mod local;
 pub mod s3;
 
-pub use backend::{create_backend, ChunkBackend};
+pub use backend::{create_backend, ChunkBackend, LocalChunk};
 pub use config::TieringConfig;
 pub use local::LocalBackend;
 pub use s3::S3Backend;

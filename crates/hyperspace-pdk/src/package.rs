@@ -102,6 +102,25 @@ pub struct HspInstallResult {
 
 pub struct HspPackage;
 
+/// Whether a package has to be signed by a trusted key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignaturePolicy {
+    Required,
+    Optional,
+}
+
+/// Unpacked size limit, against decompression bombs.
+const MAX_UNPACKED_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Parses a hex-encoded Ed25519 public key.
+pub fn parse_public_key(text: &str) -> Result<VerifyingKey, String> {
+    let bytes = hex::decode(text).map_err(|e| format!("Bad plugin key '{text}': {e}"))?;
+    let bytes: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| format!("Bad plugin key '{text}': 32 bytes expected"))?;
+    VerifyingKey::from_bytes(&bytes).map_err(|e| format!("Bad plugin key '{text}': {e}"))
+}
+
 impl HspPackage {
     /// Computes the SHA-256 hash of arbitrary bytes.
     pub fn sha256_digest(bytes: &[u8]) -> String {
@@ -236,8 +255,16 @@ impl HspPackage {
             _ => "so",
         };
 
+        // The manifest can name a library for another platform.
+        let named = fs::read_to_string(&plugin_toml)
+            .ok()
+            .and_then(|text| toml::from_str::<HspManifest>(&text).ok())
+            .and_then(|manifest| manifest.target)
+            .map(|target| dir.join(target.library_file))
+            .filter(|path| path.is_file());
+
         // Find library file in dir or target directories
-        let mut lib_file = None;
+        let mut lib_file = named;
         let candidates = [
             dir.to_path_buf(),
             dir.join("target").join("release"),
@@ -247,6 +274,9 @@ impl HspPackage {
         ];
 
         for c in &candidates {
+            if lib_file.is_some() {
+                break;
+            }
             if c.exists() {
                 if let Ok(entries) = fs::read_dir(c) {
                     for entry in entries.flatten() {
@@ -259,9 +289,6 @@ impl HspPackage {
                         }
                     }
                 }
-            }
-            if lib_file.is_some() {
-                break;
             }
         }
 
@@ -315,9 +342,25 @@ impl HspPackage {
         destination_dir: &Path,
         trusted_pubkeys: &[VerifyingKey],
     ) -> Result<HspInstallResult, String> {
+        Self::unpack_with_policy(
+            hsp_bytes,
+            destination_dir,
+            trusted_pubkeys,
+            SignaturePolicy::Optional,
+        )
+    }
+
+    /// [`Self::unpack`]; with [`SignaturePolicy::Required`] nothing is written unless a
+    /// trusted key signed the package.
+    pub fn unpack_with_policy(
+        hsp_bytes: &[u8],
+        destination_dir: &Path,
+        trusted_pubkeys: &[VerifyingKey],
+        policy: SignaturePolicy,
+    ) -> Result<HspInstallResult, String> {
         let sha256_hash = Self::sha256_digest(hsp_bytes);
 
-        let gz_decoder = GzDecoder::new(Cursor::new(hsp_bytes));
+        let gz_decoder = GzDecoder::new(Cursor::new(hsp_bytes)).take(MAX_UNPACKED_BYTES);
         let mut archive = tar::Archive::new(gz_decoder);
 
         let mut extracted_files: HashMap<String, Vec<u8>> = HashMap::new();
@@ -346,12 +389,37 @@ impl HspPackage {
             .map_err(|e| format!("Invalid plugin.toml format in package: {e}"))?;
         manifest.normalize();
 
+        // The name becomes a directory.
+        let safe_name = !manifest.name.is_empty()
+            && !manifest.name.starts_with('.')
+            && manifest
+                .name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+        if !safe_name {
+            return Err(format!("Invalid plugin name '{}'", manifest.name));
+        }
+
         // 2. Validate ABI Version
         if manifest.api_version != PDK_API_VERSION {
             return Err(format!(
                 "Incompatible plugin ABI: package has api_version={} but server requires {}",
                 manifest.api_version, PDK_API_VERSION
             ));
+        }
+
+        if let Some(target) = &manifest.target {
+            let os = match std::env::consts::OS {
+                "macos" => "darwin",
+                other => other,
+            };
+            let arch = std::env::consts::ARCH;
+            if (target.os != os && target.os != std::env::consts::OS) || target.arch != arch {
+                return Err(format!(
+                    "The package is for {}-{}, this server runs on {os}-{arch}",
+                    target.os, target.arch
+                ));
+            }
         }
 
         // 3. Locate shared library binary
@@ -410,6 +478,14 @@ impl HspPackage {
                     }
                 }
             }
+        }
+
+        if policy == SignaturePolicy::Required && !is_verified {
+            return Err(
+                "Package is not signed by a trusted key (HS_PLUGIN_TRUSTED_KEYS); \
+                 set HS_PLUGIN_ALLOW_UNSIGNED=true only for development"
+                    .to_string(),
+            );
         }
 
         // 5. Write extracted files to destination
@@ -478,7 +554,7 @@ author = "Hyperspace Dev"
         let hsp_out = dir.path().join("test_pack.hsp");
 
         // Keygen
-        let signing_key = SigningKey::generate(&mut rand::rngs::OsRng);
+        let signing_key = SigningKey::from_bytes(&[7; 32]);
         let verifying_key = signing_key.verifying_key();
 
         HspPackage::pack(
@@ -494,6 +570,20 @@ author = "Hyperspace Dev"
 
         let unpack_dir = dir.path().join("installed");
         let hsp_bytes = fs::read(&hsp_out).unwrap();
+        let strict = |keys: &[VerifyingKey], out: &str| {
+            HspPackage::unpack_with_policy(
+                &hsp_bytes,
+                &dir.path().join(out),
+                keys,
+                SignaturePolicy::Required,
+            )
+        };
+        assert!(strict(&[], "untrusted").is_err());
+        assert!(!dir.path().join("untrusted").exists());
+        assert!(strict(&[verifying_key], "trusted").unwrap().is_verified);
+        let key_text = hex::encode(verifying_key.to_bytes());
+        assert_eq!(parse_public_key(&key_text).unwrap(), verifying_key);
+
         let res = HspPackage::unpack(&hsp_bytes, &unpack_dir, &[verifying_key]).unwrap();
 
         assert_eq!(res.name, "test_pack");

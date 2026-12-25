@@ -1,49 +1,93 @@
 name: HyperspaceDB CI
 
+# Every push and every pull request, whatever the branch: release work happens on `v*` branches.
 on:
   push:
-    branches: ["main"]
   pull_request:
-    branches: ["main"]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
   RUST_LOG: info
 
 jobs:
+  dependencies:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Known vulnerabilities; accepted ones are listed with reasons in deny.toml
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories
+
+  dashboard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Dashboard
+        run: |
+          cd dashboard
+          npm ci
+          npm run lint
+          npm test
+          npm run build
+      - name: Importer
+        run: |
+          cd dashboard/service
+          npm ci
+          npm run check
+          npm test
+
+  docker:
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the image
+        run: docker build -t hyperspace:ci .
+      - name: Start it, restart it, and check that the data is there
+        run: scripts/check_docker_image.sh hyperspace:ci
+
   build-and-test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
 
       # Install Protoc (Required for tonic-build)
       - name: Install Protoc
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
-      # Install Rust Nightly
-      - name: Install Rust Nightly
-        uses: dtolnay/rust-toolchain@nightly
-        with:
-          components: clippy, rustfmt
+      # The version is pinned in rust-toolchain.toml
+      - name: Install Rust
+        run: rustup toolchain install
 
       - name: Cache Cargo Registry
-        uses: actions/cache@v3
+        uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
 
       - name: Setup Node.js (Dashboard)
-        uses: actions/setup-node@v3
+        uses: actions/setup-node@v4
         with:
-          node-version: 18
+          node-version: 22
 
       - name: Build Dashboard
         run: |
           cd dashboard
-          npm install
+          npm ci
           npm run build
 
       # 1. Check Formatting
@@ -55,12 +99,13 @@ jobs:
 
       # 2. Build
       - name: Build
-        run: cargo build --verbose
+        run: cargo build --locked
 
       # 3. Test
       - name: Run Tests
-        # Run all tests, including doc tests
-        run: cargo test --workspace --verbose
+        # Includes doc tests, crash recovery (kills the writer at random moments for every WAL
+        # mode and shard count), access control and replication
+        run: cargo test --locked --workspace
 
       # 4. Clippy (Linter)
       - name: Run Clippy
@@ -76,36 +121,34 @@ jobs:
     needs: build-and-test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
 
       # Install Protoc (Required for tonic-build)
       - name: Install Protoc
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
-      # Install Rust Nightly
-      - name: Install Rust Nightly
-        uses: dtolnay/rust-toolchain@nightly
-        with:
-          components: clippy, rustfmt
+      # The version is pinned in rust-toolchain.toml
+      - name: Install Rust
+        run: rustup toolchain install
 
       - name: Cache Cargo Registry
-        uses: actions/cache@v3
+        uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
 
       - name: Setup Node.js
-        uses: actions/setup-node@v3
+        uses: actions/setup-node@v4
         with:
-          node-version: 18
+          node-version: 22
 
       - name: Build Dashboard
         run: |
           cd dashboard
-          npm install
+          npm ci
           npm run build
 
       - name: Check SDK protobuf stubs match hyperspace.proto
@@ -115,7 +158,7 @@ jobs:
         run: |
           cargo build --release -p hyperspace-server
           mkdir -p "$RUNNER_TEMP/hs-data"
-          HS_DATA_DIR=$RUNNER_TEMP/hs-data ./target/release/hyperspace-server --port 50051 --http-port 50050 &
+          HS_GOSSIP_ENABLED=true HS_DATA_DIR=$RUNNER_TEMP/hs-data ./target/release/hyperspace-server --port 50051 --http-port 50050 &
           for i in $(seq 1 120); do
             (echo > /dev/tcp/127.0.0.1/50051) 2>/dev/null && exit 0
             sleep 1
@@ -130,7 +173,7 @@ jobs:
           npm test
 
       - name: Setup Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@v5
         with:
           python-version: "3.10"
       - name: Test Python SDK
@@ -138,6 +181,7 @@ jobs:
           cd sdks/python
           pip install ./  # installs declared dependencies; fails if one is missing
           python test_request_options.py
+          python -m unittest test_bio test_chem test_cognitive test_crypto test_fin test_legal test_onto test_sec test_verification
 
       - name: Recall gate (quantization sweep, quick)
         run: |
@@ -170,7 +214,7 @@ jobs:
   wasm-tests:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
       - name: Install wasm-pack
         run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
       - name: Build WASM

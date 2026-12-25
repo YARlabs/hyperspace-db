@@ -1,5 +1,13 @@
+mod cluster;
+mod metadata;
+
+pub use cluster::{ClusterRole, ClusterState};
+pub use metadata::CollectionMetadata;
+
 use crate::collection::CollectionImpl;
+use crate::replication::Event;
 use crate::sharded_engine::ShardedCollection;
+use crate::storage_util::write_atomic;
 use dashmap::DashMap;
 use hyperspace_core::VacuumFilterQuery;
 use hyperspace_core::{
@@ -7,7 +15,7 @@ use hyperspace_core::{
     HammingMetric, HybridMetric, JaccardMetric, LorentzMetric, ManhattanMetric, PoincareMetric,
 };
 use hyperspace_proto::hyperspace::{
-    replication_log, CreateCollectionOp, DeleteCollectionOp, ReplicationLog,
+    replication::CollectionInfo, replication_log, DeleteCollectionOp, ReplicationLog,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -19,7 +27,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use sysinfo::System;
 use tokio::sync::broadcast;
 use tokio::sync::RwLock;
-use uuid::Uuid;
 
 /// Cached check: is the v4 Thread-per-Core sharded engine requested?
 ///
@@ -52,68 +59,89 @@ fn current_time_secs() -> u64 {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub enum ClusterRole {
-    Leader,
-    Follower,
-    Standalone,
-}
-
 pub struct CollectionEntry {
     pub collection: Arc<dyn Collection>,
     pub last_accessed: AtomicU64,
     pub meta: CollectionMetadata,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ClusterState {
-    pub node_id: String,
-    pub role: ClusterRole,
-    pub upstream_peer: Option<String>, // For followers
-    pub downstream_peers: Vec<String>, // For leaders
-    pub logical_clock: u64,
+/// One lock per collection name: opening, creating, unloading and deleting exclude each
+/// other, so a directory is never opened twice or removed while it is being opened.
+type NameLocks = Arc<DashMap<String, Arc<tokio::sync::Mutex<()>>>>;
+
+async fn lock_name(locks: &NameLocks, name: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    let lock = Arc::clone(&locks.entry(name.to_string()).or_default());
+    lock.lock_owned().await
 }
 
-impl Default for ClusterState {
-    fn default() -> Self {
-        Self::new()
-    }
+/// Saves a collection and drops it from memory unless someone is using it.
+async fn unload_idle(
+    collections: &DashMap<String, CollectionEntry>,
+    base_path: &Path,
+    name: &str,
+    still_idle: impl Fn(&CollectionEntry) -> bool,
+) -> Result<bool, String> {
+    let Some(collection) = collections.get(name).map(|e| Arc::clone(&e.collection)) else {
+        return Ok(false);
+    };
+    collection.create_snapshot().await?;
+    let vector_count = collection.count();
+    drop(collection);
+    let removed = collections.remove_if(name, |_, e| {
+        Arc::strong_count(&e.collection) == 1 && still_idle(e)
+    });
+    let Some((_, entry)) = removed else {
+        return Ok(false);
+    };
+    let mut meta = entry.meta.clone();
+    meta.vector_count = vector_count;
+    meta.save(&base_path.join(name))
+        .map_err(|e| format!("Cannot save meta.json: {e}"))?;
+    Ok(true)
 }
 
-impl ClusterState {
-    pub fn new() -> Self {
-        Self {
-            node_id: Uuid::new_v4().to_string(),
-            role: ClusterRole::Leader, // Defaults to Leader role.
-            upstream_peer: None,
-            downstream_peers: Vec::new(),
-            logical_clock: 0,
-        }
+/// Names are directory names: a separator in one would reach the data of other tenants.
+fn check_name(name: &str) -> Result<(), String> {
+    let bad = |c: char| c.is_control() || matches!(c, '/' | '\\' | ':');
+    if name.is_empty() || name.len() > 200 || name.starts_with('.') || name.contains(bad) {
+        return Err(format!("Invalid collection name '{}'", name.escape_debug()));
     }
+    Ok(())
+}
 
-    pub fn tick(&mut self) -> u64 {
-        self.logical_clock += 1;
-        self.logical_clock
-    }
+/// Shard count for a new collection, `None` for the single-shard engine.
+fn default_shards(expected_vectors: Option<u64>) -> Option<usize> {
+    v4_engine_enabled().then(|| crate::sharded_engine::auto_shard_count(expected_vectors))
+}
 
-    pub fn merge(&mut self, remote_clock: u64) {
-        if remote_clock > self.logical_clock {
-            self.logical_clock = remote_clock;
-        }
-        self.logical_clock += 1;
+fn info_of(name: &str, meta: &CollectionMetadata) -> CollectionInfo {
+    CollectionInfo {
+        name: name.to_string(),
+        schema: Some(meta.get_schema()),
+        quantization: meta.quantization.clone(),
+        shards: if meta.sharded {
+            meta.shards.unwrap_or(1) as u32
+        } else {
+            0
+        },
     }
 }
 
 pub struct CollectionManager {
     base_path: PathBuf,
+    name_locks: NameLocks,
     // Stores entries with metadata (e.g., access time).
     collections: Arc<DashMap<String, CollectionEntry>>,
-    replication_tx: broadcast::Sender<ReplicationLog>,
+    replication_tx: broadcast::Sender<Event>,
     pub event_tx: broadcast::Sender<hyperspace_proto::hyperspace::EventMessage>,
     pub cluster_state: Arc<RwLock<ClusterState>>,
     pub cluster_clock: Arc<AtomicU64>,
+    pub total_ops: Arc<AtomicU64>,
     pub system: Arc<Mutex<System>>,
     pub plugins: Arc<hyperspace_pdk::PluginRegistry>,
+    /// How far replication is, for status pages and metrics.
+    pub replication: crate::replication::Progress,
+    pub backups: crate::backup::Backups,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -124,7 +152,7 @@ pub struct UserUsage {
 }
 
 impl CollectionManager {
-    fn get_internal_name(user_id: &str, collection_name: &str) -> String {
+    pub(crate) fn get_internal_name(user_id: &str, collection_name: &str) -> String {
         format!("{user_id}_{collection_name}")
     }
 
@@ -132,22 +160,45 @@ impl CollectionManager {
         &self.base_path
     }
 
+    pub fn record_op(&self) {
+        self.total_ops.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn total_ops(&self) -> u64 {
+        self.total_ops.load(Ordering::Relaxed)
+    }
+
+    pub fn compute_qps(delta_ops: u64, elapsed_secs: f64) -> f64 {
+        if elapsed_secs <= 0.0 {
+            0.0
+        } else {
+            delta_ops as f64 / elapsed_secs
+        }
+    }
+
     pub fn new(
         base_path: PathBuf,
-        replication_tx: broadcast::Sender<ReplicationLog>,
+        replication_tx: broadcast::Sender<Event>,
         event_tx: broadcast::Sender<hyperspace_proto::hyperspace::EventMessage>,
     ) -> Self {
         // Try load cluster state
         let state_path = base_path.join("cluster.json");
         let state = if state_path.exists() {
-            let data = fs::read_to_string(&state_path).unwrap_or_default();
-            serde_json::from_str(&data).unwrap_or_else(|_| ClusterState::new())
+            fs::read_to_string(&state_path)
+                .map_err(|e| e.to_string())
+                .and_then(|data| serde_json::from_str(&data).map_err(|e| e.to_string()))
+                .unwrap_or_else(|e| {
+                    tracing::error!("cluster.json is unreadable ({e}); using a new node id");
+                    ClusterState::new()
+                })
         } else {
             let s = ClusterState::new();
             if let Ok(data) = serde_json::to_string_pretty(&s) {
                 // Create dir if needed
                 let _ = fs::create_dir_all(&base_path);
-                let _ = fs::write(&state_path, data);
+                if let Err(e) = write_atomic(&state_path, data.as_bytes()) {
+                    tracing::warn!("Cannot write cluster.json: {e}");
+                }
             }
             s
         };
@@ -155,6 +206,8 @@ impl CollectionManager {
         let collections = Arc::new(DashMap::<String, CollectionEntry>::new());
         let mgr_weak = Arc::downgrade(&collections);
         let base_clone = base_path.clone();
+        let name_locks = NameLocks::default();
+        let reaper_locks = Arc::clone(&name_locks);
 
         // Background coarse clock ticker: updates atomic timestamp every second to avoid syscalls in hot path.
         tokio::spawn(async {
@@ -173,6 +226,9 @@ impl CollectionManager {
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(3600);
+            if idle_timeout_sec == 0 {
+                return; // 0 = keep collections loaded
+            }
             let timeout = Duration::from_secs(idle_timeout_sec);
 
             // Check at least as often as the timeout, but not more than once a minute (unless timeout is small)
@@ -201,16 +257,15 @@ impl CollectionManager {
                 }
 
                 for key in to_remove {
-                    if let Some((_, entry)) = mgr_map.remove(&key) {
-                        // Persist vector_count to meta.json before dropping from memory
-                        let mut meta = entry.meta.clone();
-                        meta.vector_count = entry.collection.count();
-                        let col_dir = base_clone.join(&key);
-                        let _ = meta.save(&col_dir);
-                        println!(
-                            "💤 Idling collection '{key}' ({} vectors) unloaded from memory",
-                            meta.vector_count
-                        );
+                    let _guard = lock_name(&reaper_locks, &key).await;
+                    let idle = |e: &CollectionEntry| {
+                        current_time_secs().saturating_sub(e.last_accessed.load(Ordering::Relaxed))
+                            > timeout.as_secs()
+                    };
+                    match unload_idle(&mgr_map, &base_clone, &key, idle).await {
+                        Ok(true) => tracing::info!("Idle collection '{key}' unloaded from memory"),
+                        Ok(false) => {}
+                        Err(e) => tracing::error!("Collection '{key}' stays loaded: {e}"),
                     }
                 }
             }
@@ -237,12 +292,16 @@ impl CollectionManager {
 
         Self {
             base_path,
+            name_locks,
             collections,
             replication_tx,
             event_tx,
             cluster_state: Arc::new(RwLock::new(state)),
             cluster_clock,
+            total_ops: Arc::new(AtomicU64::new(0)),
             system,
+            replication: crate::replication::Progress::default(),
+            backups: crate::backup::Backups::default(),
             plugins: {
                 let registry = hyperspace_pdk::PluginRegistry::new();
                 // 1. Built-in core plugins compiled directly with host allocator
@@ -292,7 +351,11 @@ impl CollectionManager {
             .await
     }
 
-    pub async fn load_existing(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    /// Opens every collection and returns the names of those that could not be opened.
+    pub async fn load_existing(
+        &self,
+    ) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
+        let mut failed = Vec::new();
         if !self.base_path.exists() {
             fs::create_dir_all(&self.base_path)?;
         }
@@ -302,24 +365,35 @@ impl CollectionManager {
             let path = entry.path();
             if path.is_dir() {
                 if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                    // Load metadata to determine dimension and metric
+                    // Copies from before an upgrade and archives are not collections.
+                    if name.starts_with('.')
+                        || matches!(name, "legacy_v3_migrated" | "legacy_v3" | "legacy")
+                    {
+                        continue;
+                    }
 
-                    if let Ok(meta) = CollectionMetadata::load(&path) {
-                        self.instantiate_collection(name, meta).await?;
-                        println!("Loaded collection: {name}");
-                    } else {
-                        eprintln!("Skipping unknown directory (no meta.json): {name}");
+                    match CollectionMetadata::load(&path) {
+                        // One damaged collection must not keep the others offline.
+                        Ok(meta) => match self.instantiate_collection(name, meta, None).await {
+                            Ok(()) => tracing::info!("Loaded collection: {name}"),
+                            Err(e) => {
+                                tracing::error!("Collection '{name}' could not be loaded: {e}");
+                                failed.push(name.to_string());
+                            }
+                        },
+                        Err(e) => tracing::warn!("Skipping directory '{name}': meta.json: {e}"),
                     }
                 }
             }
         }
-        Ok(())
+        Ok(failed)
     }
 
     async fn instantiate_collection(
         &self,
         name: &str,
         meta: CollectionMetadata,
+        announce: Option<Event>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let col_dir = self.base_path.join(name);
         let wal_path = col_dir.join("wal.log");
@@ -425,6 +499,12 @@ impl CollectionManager {
             }
         };
 
+        self.cluster_clock
+            .fetch_max(collection.last_clock(), Ordering::AcqRel);
+        // Before anyone can write to it, so that replicas see the creation first.
+        if let Some(event) = announce {
+            let _ = self.replication_tx.send(event);
+        }
         let entry = CollectionEntry {
             collection,
             last_accessed: AtomicU64::new(current_time_secs()),
@@ -441,7 +521,7 @@ impl CollectionManager {
         schema: hyperspace_proto::hyperspace::CollectionSchema,
     ) -> Result<(), String> {
         let internal_name = Self::get_internal_name(user_id, name);
-        self.create_collection_internal(&internal_name, schema, true, None, None)
+        self.create_collection_internal(&internal_name, schema, true, None, default_shards(None))
             .await
     }
 
@@ -472,18 +552,24 @@ impl CollectionManager {
             schema,
             true,
             quantization,
-            expected_vectors,
+            default_shards(expected_vectors),
         )
         .await
     }
 
     pub async fn create_collection_from_replication(
         &self,
-        name: &str,
-        schema: hyperspace_proto::hyperspace::CollectionSchema,
+        info: CollectionInfo,
     ) -> Result<(), String> {
-        self.create_collection_internal(name, schema, false, None, None)
-            .await
+        let schema = info.schema.ok_or("collection without a schema")?;
+        self.create_collection_internal(
+            &info.name,
+            schema,
+            false,
+            Some(info.quantization),
+            (info.shards > 0).then_some(info.shards as usize),
+        )
+        .await
     }
 
     pub async fn rebuild_collection(&self, user_id: &str, name: &str) -> Result<(), String> {
@@ -499,41 +585,21 @@ impl CollectionManager {
     ) -> Result<(), String> {
         let internal_name = Self::get_internal_name(user_id, name);
         // Trigger optimization (Hot Vacuum)
-        if let Some(entry) = self.collections.get(&internal_name) {
-            let start = std::time::Instant::now();
-            loop {
-                let q = entry.collection.queue_size();
-                let w = entry.collection.write_buffer_size();
-                if q == 0 && w == 0 {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
-                if start.elapsed().as_secs() > 30 {
-                    break;
-                }
-            }
-            entry
-                .collection
-                .optimize_with_filter(filter)
-                .await
-                .map_err(|e| format!("Optimization failed: {e}"))?;
-            Ok(())
-        } else {
-            Err("Collection not found".to_string())
-        }
+        let collection = self
+            .get_by_internal_name(&internal_name)
+            .await
+            .ok_or("Collection not found")?;
+        collection
+            .optimize_with_filter(filter)
+            .await
+            .map_err(|e| format!("Optimization failed: {e}"))
     }
 
     pub fn get_collection_counts(&self) -> (usize, usize) {
         // Active: currently in DashMap (RAM)
         let active = self.collections.len();
 
-        // Total: count directories in data folder
-        let total = match std::fs::read_dir(&self.base_path) {
-            Ok(entries) => entries
-                .filter(|e| e.is_ok() && e.as_ref().unwrap().path().is_dir())
-                .count(),
-            Err(_) => 0,
-        };
+        let total = self.list_stored().len();
 
         // Idle = Total - Active
         let idle = total.saturating_sub(active);
@@ -546,13 +612,16 @@ impl CollectionManager {
         schema: hyperspace_proto::hyperspace::CollectionSchema,
         replicate: bool,
         quantization_override: Option<String>,
-        expected_vectors: Option<u64>,
+        // `None`: the single-shard engine.
+        shards: Option<usize>,
     ) -> Result<(), String> {
-        if self.collections.contains_key(name) {
+        check_name(name)?;
+        let _guard = lock_name(&self.name_locks, name).await;
+        let col_dir = self.base_path.join(name);
+        // Also when it is not loaded: its data must not be reinterpreted.
+        if self.collections.contains_key(name) || col_dir.join("meta.json").exists() {
             return Err(format!("Collection '{name}' already exists"));
         }
-
-        let col_dir = self.base_path.join(name);
         if !col_dir.exists() {
             fs::create_dir_all(&col_dir).map_err(|e| e.to_string())?;
         }
@@ -584,7 +653,7 @@ impl CollectionManager {
         // Mark collection as sharded when the v4 engine is requested.
         // This flag is persisted in meta.json so subsequent restarts reload the
         // correct engine without needing HS_V4_ENGINE to be set again.
-        let sharded = v4_engine_enabled();
+        let sharded = shards.is_some();
         if sharded {
             tracing::info!("[v4] Creating '{name}' with ShardedCollection (HS_V4_ENGINE=1)");
         }
@@ -598,38 +667,46 @@ impl CollectionManager {
             sharded,
             encrypted,
             vector_count: 0,
-            shards: sharded.then(|| crate::sharded_engine::auto_shard_count(expected_vectors)),
+            shards,
         };
 
         meta.save(&col_dir).map_err(|e| e.to_string())?;
 
-        self.instantiate_collection(name, meta)
+        let announce = replicate.then(|| Event::Created {
+            info: info_of(name, &meta),
+            clock: self.tick_cluster_clock(),
+        });
+        self.instantiate_collection(name, meta, announce)
             .await
-            .map_err(|e| e.to_string())?;
-
-        if replicate {
-            // Broadcast replication event
-            let clock = self.tick_cluster_clock().await;
-            let log = ReplicationLog {
-                logical_clock: clock,
-                origin_node_id: self.cluster_state.read().await.node_id.clone(),
-                collection: name.to_string(),
-                operation: Some(replication_log::Operation::CreateCollection(
-                    CreateCollectionOp {
-                        schema: Some(schema),
-                    },
-                )),
-            };
-            let _ = self.replication_tx.send(log);
-        }
-
-        Ok(())
+            .map_err(|e| e.to_string())
     }
 
+    /// Settings of a collection (by internal name), loaded or not.
+    pub fn collection_info(&self, name: &str) -> Option<CollectionInfo> {
+        if let Some(entry) = self.collections.get(name) {
+            return Some(info_of(name, &entry.meta));
+        }
+        check_name(name).ok()?;
+        let meta = CollectionMetadata::load(&self.base_path.join(name)).ok()?;
+        Some(info_of(name, &meta))
+    }
+
+    /// Internal names of all collections, loaded or not.
+    pub fn list_stored(&self) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(&self.base_path)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.path().join("meta.json").exists())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Collection by its internal (`{user}_{name}`) name, loading it if needed.
     pub async fn get_internal(&self, internal_name: &str) -> Option<Arc<dyn Collection>> {
-        self.collections
-            .get(internal_name)
-            .map(|entry| entry.collection.clone())
+        self.get_by_internal_name(internal_name).await
     }
 
     pub async fn get_metadata(&self, user_id: &str, name: &str) -> Option<CollectionMetadata> {
@@ -649,6 +726,7 @@ impl CollectionManager {
         if let Some(entry) = self.collections.get(&internal_name) {
             return Some(entry.meta.clone());
         }
+        check_name(&internal_name).ok()?;
         let col_dir = self.base_path.join(&internal_name);
         if col_dir.exists() && col_dir.join("meta.json").exists() {
             if let Ok(meta) = CollectionMetadata::load(&col_dir) {
@@ -668,33 +746,40 @@ impl CollectionManager {
     pub async fn get(&self, user_id: &str, name: &str) -> Option<Arc<dyn Collection>> {
         let internal_name = Self::get_internal_name(user_id, name);
 
-        // 1. Fast path: Check memory
-        if let Some(entry) = self.collections.get(&internal_name) {
-            // Update LRU clock
-            entry
-                .last_accessed
-                .store(current_time_secs(), Ordering::Relaxed);
-            return Some(entry.collection.clone());
-        }
+        self.get_by_internal_name(&internal_name).await
+    }
 
-        // 2. Slow path: Check disk (Lazy Loading) - Wake up cold collection
-        let col_dir = self.base_path.join(&internal_name);
-        if col_dir.exists() && col_dir.join("meta.json").exists() {
-            // Try to load metadata and revive collection
-            if let Ok(meta) = CollectionMetadata::load(&col_dir) {
-                println!("🧊 Waking up cold collection: '{internal_name}'");
-                if let Ok(()) = self.instantiate_collection(&internal_name, meta).await {
-                    // Check map again after loading
-                    if let Some(entry) = self.collections.get(&internal_name) {
-                        return Some(entry.collection.clone());
-                    }
-                } else {
-                    eprintln!("Failed to revive cold collection '{internal_name}'");
-                }
-            }
-        }
+    fn loaded(&self, internal_name: &str) -> Option<Arc<dyn Collection>> {
+        let entry = self.collections.get(internal_name)?;
+        entry
+            .last_accessed
+            .store(current_time_secs(), Ordering::Relaxed);
+        Some(Arc::clone(&entry.collection))
+    }
 
-        None
+    async fn get_by_internal_name(&self, internal_name: &str) -> Option<Arc<dyn Collection>> {
+        if let Some(collection) = self.loaded(internal_name) {
+            return Some(collection);
+        }
+        // Wake up a cold collection.
+        check_name(internal_name).ok()?;
+        let col_dir = self.base_path.join(internal_name);
+        if !col_dir.join("meta.json").exists() {
+            return None;
+        }
+        let _guard = lock_name(&self.name_locks, internal_name).await;
+        if let Some(collection) = self.loaded(internal_name) {
+            return Some(collection);
+        }
+        let result = match CollectionMetadata::load(&col_dir) {
+            Ok(meta) => self.instantiate_collection(internal_name, meta, None).await,
+            Err(e) => Err(e.into()),
+        };
+        if let Err(e) = result {
+            tracing::error!("Collection '{internal_name}' could not be loaded: {e}");
+            return None;
+        }
+        self.loaded(internal_name)
     }
 
     pub fn list(&self, user_id: &str) -> Vec<String> {
@@ -825,18 +910,15 @@ impl CollectionManager {
         self.cluster_clock.load(Ordering::Relaxed)
     }
 
-    pub async fn tick_cluster_clock(&self) -> u64 {
-        let mut state = self.cluster_state.write().await;
-        let c = state.tick();
-        self.cluster_clock.store(c, Ordering::Relaxed);
-        c
+    /// Next value of the logical clock.
+    #[inline]
+    pub fn tick_cluster_clock(&self) -> u64 {
+        self.cluster_clock.fetch_add(1, Ordering::AcqRel) + 1
     }
 
-    pub async fn merge_cluster_clock(&self, remote_clock: u64) {
-        let mut state = self.cluster_state.write().await;
-        state.merge(remote_clock);
-        self.cluster_clock
-            .store(state.logical_clock, Ordering::Relaxed);
+    /// Moves the clock past one received from another node.
+    pub fn merge_cluster_clock(&self, remote_clock: u64) {
+        self.cluster_clock.fetch_max(remote_clock, Ordering::AcqRel);
     }
 
     pub async fn delete_collection(&self, user_id: &str, name: &str) -> Result<(), String> {
@@ -844,13 +926,55 @@ impl CollectionManager {
         self.delete_collection_internal(&internal_name, true).await
     }
 
+    /// Before 4.3.0 collections made without an API key belonged to `anonymous`, so they went
+    /// out of sight once a key was set. Now they belong to the main administrator. Call this
+    /// before [`Self::load_existing`].
+    pub async fn adopt_anonymous(&self) {
+        const ADMIN: &str = "default_admin";
+        for name in self.list("anonymous") {
+            let from = self
+                .base_path
+                .join(Self::get_internal_name("anonymous", &name));
+            let to = self.base_path.join(Self::get_internal_name(ADMIN, &name));
+            // Old releases made an empty `default` themselves.
+            if name == "default" && to.exists() {
+                let empty = self.get(ADMIN, &name).await.is_some_and(|c| c.count() == 0);
+                if empty {
+                    if let Err(e) = self.delete_collection(ADMIN, &name).await {
+                        tracing::warn!("The empty collection 'default' was not removed: {e}");
+                    }
+                }
+            }
+            if to.exists() {
+                tracing::warn!(
+                    "'{name}' exists both for `anonymous` and for `{ADMIN}`; the first one is \
+                     reachable as 'anonymous/{name}'"
+                );
+            } else if let Err(e) = std::fs::rename(&from, &to) {
+                tracing::error!("{} could not be renamed: {e}", from.display());
+            } else {
+                tracing::info!("Collection '{name}' of `anonymous` now belongs to `{ADMIN}`");
+            }
+        }
+    }
+
     pub async fn freeze_collection(&self, user_id: &str, name: &str) -> Result<(), String> {
         let internal_name = Self::get_internal_name(user_id, name);
+        check_name(&internal_name)?;
         let col_dir = self.base_path.join(&internal_name);
 
-        // 1. Remove from RAM if loaded
-        if self.collections.remove(&internal_name).is_some() {
-            println!("💤 Collection '{name}' manually frozen (unloaded from memory).");
+        // 1. Save, then remove from RAM if loaded. Requests in flight finish on their handle.
+        let _guard = lock_name(&self.name_locks, &internal_name).await;
+        let loaded = self
+            .collections
+            .get(&internal_name)
+            .map(|e| (Arc::clone(&e.collection), e.meta.clone()));
+        if let Some((collection, mut meta)) = loaded {
+            collection.create_snapshot().await?;
+            meta.vector_count = collection.count();
+            meta.save(&col_dir).map_err(|e| e.to_string())?;
+            self.collections.remove(&internal_name);
+            tracing::info!("Collection '{internal_name}' frozen (unloaded from memory)");
             return Ok(());
         }
 
@@ -860,6 +984,78 @@ impl CollectionManager {
         }
 
         Err("Collection not found".to_string())
+    }
+
+    /// Tells followers about a change of this node, if there are any.
+    pub fn announce(&self, event: Event) {
+        let _ = self.replication_tx.send(event);
+    }
+
+    /// Copies a collection (internal name) to `dir`. Returns its number of vectors, `None` if
+    /// it does not exist.
+    pub async fn back_up_collection(
+        &self,
+        name: &str,
+        dir: &Path,
+    ) -> Result<Option<usize>, String> {
+        if crate::chunk_backend::is_tiered() {
+            // Its files alone need not be complete: some chunks may be in the cloud only.
+            self.get_by_internal_name(name).await;
+        }
+        // Neither opened, unloaded nor deleted meanwhile.
+        let _guard = lock_name(&self.name_locks, name).await;
+        let col_dir = self.base_path.join(name);
+        if !col_dir.join("meta.json").exists() {
+            return Ok(None);
+        }
+        let loaded = self
+            .collections
+            .get(name)
+            .map(|e| (Arc::clone(&e.collection), e.meta.clone()));
+        let Some((collection, mut meta)) = loaded else {
+            if crate::chunk_backend::is_tiered() {
+                return Err("it cannot be loaded, see the log".into());
+            }
+            let to = dir.to_path_buf();
+            tokio::task::spawn_blocking(move || crate::storage_util::copy_tree(&col_dir, &to))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+            let meta = CollectionMetadata::load(dir).map_err(|e| e.to_string())?;
+            return Ok(Some(meta.vector_count));
+        };
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        meta.vector_count = collection.back_up(dir).await?;
+        meta.save(dir).map_err(|e| e.to_string())?;
+        Ok(Some(meta.vector_count))
+    }
+
+    /// Adds a collection as `name` (internal) whose files `fill` writes to a directory.
+    pub async fn adopt_directory(
+        &self,
+        name: &str,
+        fill: impl FnOnce(&Path) -> Result<(), String> + Send + 'static,
+    ) -> Result<(), String> {
+        check_name(name)?;
+        let _guard = lock_name(&self.name_locks, name).await;
+        let col_dir = self.base_path.join(name);
+        if self.collections.contains_key(name) || col_dir.exists() {
+            return Err(format!("Collection '{name}' already exists"));
+        }
+        let partial = self.base_path.join(format!(".{name}.restoring"));
+        let to = partial.clone();
+        let copied = tokio::task::spawn_blocking(move || {
+            if to.exists() {
+                fs::remove_dir_all(&to).map_err(|e| e.to_string())?;
+            }
+            fill(&to)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .and_then(|()| fs::rename(&partial, &col_dir).map_err(|e| e.to_string()));
+        copied.inspect_err(|_| {
+            let _ = fs::remove_dir_all(&partial);
+        })
     }
 
     pub async fn unfreeze_collection(&self, user_id: &str, name: &str) -> Result<(), String> {
@@ -876,10 +1072,15 @@ impl CollectionManager {
     }
 
     async fn delete_collection_internal(&self, name: &str, replicate: bool) -> Result<(), String> {
+        check_name(name)?;
+        let _guard = lock_name(&self.name_locks, name).await;
         let mut found = false;
 
         // 1. Remove from in-memory map
-        if let Some((_, _col)) = self.collections.remove(name) {
+        if let Some((_, entry)) = self.collections.remove(name) {
+            // A request may still hold the collection: it must not write to a directory
+            // that a new collection of the same name will use.
+            entry.collection.close().await;
             found = true;
         }
 
@@ -887,13 +1088,14 @@ impl CollectionManager {
         let col_dir = self.base_path.join(name);
         crate::chunk_searcher::invalidate_chunk_cache(&col_dir);
         if col_dir.exists() {
+            crate::shard_storage::forget_chunks(&col_dir);
             fs::remove_dir_all(col_dir).map_err(|e| e.to_string())?;
             found = true;
         }
 
         // 3. Replicate if it was found or if we want to ensure eventual consistency
         if replicate && found {
-            let clock = self.tick_cluster_clock().await;
+            let clock = self.tick_cluster_clock();
             let log = ReplicationLog {
                 logical_clock: clock,
                 origin_node_id: self.cluster_state.read().await.node_id.clone(),
@@ -902,7 +1104,7 @@ impl CollectionManager {
                     DeleteCollectionOp {},
                 )),
             };
-            let _ = self.replication_tx.send(log);
+            let _ = self.replication_tx.send(Event::Log(log));
         }
 
         // Idempotent: return success even if not found
@@ -928,7 +1130,7 @@ impl CollectionManager {
                 if path.is_dir() && path.join("meta.json").exists() {
                     if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                         if name.starts_with(&prefix) {
-                            usage.disk_usage_bytes += calculate_dir_size(&path).unwrap_or(0);
+                            usage.disk_usage_bytes += crate::storage_util::disk_usage(&path);
 
                             // If this collection wasn't found in memory during step 1,
                             // it means it's an idle collection on disk.
@@ -955,18 +1157,18 @@ impl CollectionManager {
                 let path = entry.path();
                 if path.is_dir() {
                     if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                        // Parse {user_id}_{collection_name}
-                        // We assume the first part before '_' is user_id.
-                        // If no underscore, treat as "default_admin" or skip.
-                        // Standard format: "{user_id}_{name}"
-
-                        let user_id = if let Some((u, _)) = name.split_once('_') {
-                            u
+                        // Copies from before an upgrade are not collections.
+                        if name.starts_with('.') || name == "legacy_v3_migrated" {
+                            continue;
+                        }
+                        // `default_admin` is the only user id with an underscore.
+                        let user_id = if name.starts_with("default_admin_") {
+                            "default_admin"
                         } else {
-                            "unknown"
+                            name.split_once('_').map_or("unknown", |(user, _)| user)
                         };
 
-                        let size = calculate_dir_size(&path).unwrap_or(0);
+                        let size = crate::storage_util::disk_usage(&path);
                         let usage = report
                             .entry(user_id.to_string())
                             .or_insert(UserUsage::default());
@@ -985,249 +1187,6 @@ impl CollectionManager {
     }
 }
 
-fn calculate_dir_size(path: &Path) -> std::io::Result<u64> {
-    let mut total_size = 0u64;
-
-    if let Ok(entries) = std::fs::read_dir(path) {
-        for entry in entries.flatten() {
-            let metadata = entry.metadata()?;
-            if metadata.is_file() {
-                total_size += metadata.len();
-            } else if metadata.is_dir() {
-                total_size += calculate_dir_size(&entry.path())?;
-            }
-        }
-    }
-    Ok(total_size)
-}
-
-#[derive(serde::Serialize, serde::Deserialize, Clone)]
-pub struct CollectionMetadata {
-    pub schema: Option<hyperspace_proto::hyperspace::CollectionSchema>,
-    pub dimension: Option<u32>,
-    pub metric: Option<String>,
-    pub quantization: String,
-    /// If `true`, this collection was created with the v4 `ShardedCollection` engine.
-    /// The shard directories (`shard_0/`, `shard_1/`, …) live inside the collection dir.
-    /// Set to `false` (via `#[serde(default)]`) for all legacy v3 collections so that
-    /// existing `meta.json` files without this field continue to load correctly.
-    #[serde(default)]
-    pub sharded: bool,
-    #[serde(default)]
-    pub encrypted: bool,
-    #[serde(default)]
-    pub vector_count: usize,
-    /// Shard count chosen at creation (v4 engine). `None` in pre-4.2.5 `meta.json`; the
-    /// shard directories on disk win either way.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub shards: Option<usize>,
-}
-
-impl CollectionMetadata {
-    pub fn save(&self, dir: &Path) -> std::io::Result<()> {
-        let s = serde_json::to_string_pretty(self)?;
-        fs::write(dir.join("meta.json"), s)
-    }
-
-    pub fn load(dir: &Path) -> std::io::Result<Self> {
-        let s = fs::read_to_string(dir.join("meta.json"))?;
-        let meta: Self = serde_json::from_str(&s)?;
-        Ok(meta)
-    }
-
-    pub fn get_schema(&self) -> hyperspace_proto::hyperspace::CollectionSchema {
-        if let Some(schema) = &self.schema {
-            schema.clone()
-        } else {
-            hyperspace_proto::hyperspace::CollectionSchema {
-                components: vec![hyperspace_proto::hyperspace::VectorComponent {
-                    name: "default".to_string(),
-                    metric: self.metric.clone().unwrap_or_else(|| "l2".to_string()),
-                    full_dimension: self.dimension.unwrap_or(0),
-                    weight: 1.0,
-                }],
-                cascade_pipeline: vec![],
-                encrypted: Some(self.encrypted),
-            }
-        }
-    }
-
-    pub fn dimension(&self) -> usize {
-        self.get_schema()
-            .components
-            .iter()
-            .map(|c| c.full_dimension as usize)
-            .sum()
-    }
-
-    pub fn metric_name(&self) -> String {
-        let schema = self.get_schema();
-        if schema.components.len() > 1 {
-            let has_lorentz = schema.components.iter().any(|c| c.metric == "lorentz");
-            let has_euc_or_cos = schema
-                .components
-                .iter()
-                .any(|c| c.metric == "euclidean" || c.metric == "cosine" || c.metric == "l2");
-            if has_lorentz && has_euc_or_cos {
-                return "hybrid".to_string();
-            }
-        }
-        schema
-            .components
-            .first()
-            .map_or_else(|| "l2".to_string(), |c| c.metric.clone())
-    }
-
-    pub fn is_mrl(&self) -> bool {
-        self.schema
-            .as_ref()
-            .map_or(false, |s| !s.cascade_pipeline.is_empty())
-    }
-
-    pub fn mrl_cutoff_dimension(&self) -> Option<u32> {
-        self.schema
-            .as_ref()
-            .and_then(|s| s.cascade_pipeline.first())
-            .map(|layer| layer.cutoff_dimension)
-    }
-
-    pub fn mrl_rerank_top_k(&self) -> Option<u32> {
-        self.schema
-            .as_ref()
-            .and_then(|s| s.cascade_pipeline.first())
-            .map(|layer| layer.rerank_top_k)
-    }
-
-    /// Hybrid code layout of a collection directory (4.2.5): new hybrid collections keep
-    /// the 33-D Lorentz head exact and quantize only the Euclidean tail with a working code
-    /// for every level (see [`Self::hybrid_tail_mode`]); collections that already hold data
-    /// without the marker keep the pre-4.2.5 mapping, so their stored codes stay readable.
-    pub fn quantization_mode_in(
-        &self,
-        col_dir: &std::path::Path,
-    ) -> hyperspace_core::QuantizationMode {
-        let Some(v2) = self.hybrid_tail_mode() else {
-            return self.quantization_mode();
-        };
-        let marker = col_dir.join(HYBRID_CODES_MARKER);
-        if marker.exists() {
-            return v2;
-        }
-        if dir_has_data(col_dir) {
-            return self.quantization_mode();
-        }
-        match std::fs::write(&marker, "2") {
-            Ok(()) => v2,
-            Err(_) => self.quantization_mode(),
-        }
-    }
-
-    /// Mode of a new hybrid collection (`dimension > 33`): the 33-D Lorentz head stays exact
-    /// `f32` and the Euclidean tail gets a code of the requested size class. The pre-4.2.5
-    /// levels quantized the head too, or only worked at 801-D (recall@10 on 33 + 768-D:
-    /// `turbo` 62.6%, `ternary` 70.5%, `pq` 63.4%, `extreme` at other widths 0.1%,
-    /// `medium` at other widths 4.2%); the tail codes reach 84–99.8% single pass and 100%
-    /// with the default rerank, with 3–6× faster distances.
-    pub fn hybrid_tail_mode(&self) -> Option<hyperspace_core::QuantizationMode> {
-        use hyperspace_core::QuantizationMode as Q;
-        if self.metric_name() != "hybrid" || self.dimension() <= 33 {
-            return None;
-        }
-        Some(match self.quantization.as_str() {
-            "none" => Q::None,
-            // 4-bit class: 524 B per 33 + 768-D vector.
-            "rabitq4" | "turbo" | "turboquant" | "medium_plus" => Q::RaBitQ4,
-            // ~2-bit class: 332 B.
-            "rabitq2" | "ternary" | "bitnet" => Q::RaBitQ2,
-            // 1-bit class: 236 B.
-            "rabitq" | "extreme" | "binary" => Q::RaBitQ,
-            // Product quantization: PQ4 fast-scan of the tail, 228 B.
-            "pq4"
-            | "pq_fastscan"
-            | "pq"
-            | "product_quantization"
-            | "opq"
-            | "optimized_product_quantization" => Q::PQ4,
-            // medium / scalar: exact head + int8 tail with a per-vector scale (904 B).
-            _ => Q::AsymmetricHybrid801,
-        })
-    }
-
-    pub fn quantization_mode(&self) -> hyperspace_core::QuantizationMode {
-        let metric = self.metric_name();
-        let dim = self.dimension();
-        match self.quantization.as_str() {
-            "none" => hyperspace_core::QuantizationMode::None,
-            "extreme" | "binary" => {
-                if metric == "hybrid" && dim == 801 {
-                    hyperspace_core::QuantizationMode::AsymmetricHybridExtreme
-                } else {
-                    hyperspace_core::QuantizationMode::Binary
-                }
-            }
-            "turbo" | "turboquant" => hyperspace_core::QuantizationMode::Turbo,
-            "ternary" | "bitnet" => hyperspace_core::QuantizationMode::Ternary,
-            "pq" | "product_quantization" => hyperspace_core::QuantizationMode::ProductQuantization,
-            // RaBitQ / PQ4 estimate Euclidean geometry; other metrics fall back to ScalarI8.
-            "rabitq" if matches!(metric.as_str(), "l2" | "cosine") => {
-                hyperspace_core::QuantizationMode::RaBitQ
-            }
-            "rabitq4" if matches!(metric.as_str(), "l2" | "cosine") => {
-                hyperspace_core::QuantizationMode::RaBitQ4
-            }
-            "rabitq2" if matches!(metric.as_str(), "l2" | "cosine") => {
-                hyperspace_core::QuantizationMode::RaBitQ2
-            }
-            "pq4" | "pq_fastscan" if matches!(metric.as_str(), "l2" | "cosine") => {
-                hyperspace_core::QuantizationMode::PQ4
-            }
-            "opq" | "optimized_product_quantization" => hyperspace_core::QuantizationMode::OPQ,
-            "medium_plus" => {
-                if metric == "hybrid" && dim == 801 {
-                    hyperspace_core::QuantizationMode::AsymmetricHybridLowBit
-                } else {
-                    hyperspace_core::QuantizationMode::ScalarI4
-                }
-            }
-            // "medium" (and legacy "scalar", "asymmetric_hybrid_801"):
-            // Auto-select AsymmetricHybrid801 when the collection is Hybrid+dim=801,
-            // otherwise use ScalarI8. This prevents:
-            //   - ScalarI8 corrupting Lorentz time coordinates in hybrid vecs (quality loss)
-            //   - AsymmetricHybrid801 panicking on non-801-dim collections
-            _ => {
-                if metric == "hybrid" && dim == 801 {
-                    hyperspace_core::QuantizationMode::AsymmetricHybrid801
-                } else {
-                    hyperspace_core::QuantizationMode::ScalarI8
-                }
-            }
-        }
-    }
-}
-
-/// Marker of a hybrid collection created with the 4.2.5 head / tail code layout.
-const HYBRID_CODES_MARKER: &str = "hybrid_codes.v2";
-
-/// Whether a collection directory already holds vectors (any non-empty file other than
-/// its metadata, up to two levels deep: shard directories included).
-fn dir_has_data(dir: &std::path::Path) -> bool {
-    fn walk(dir: &std::path::Path, depth: usize) -> bool {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return false;
-        };
-        entries.flatten().any(|e| {
-            let path = e.path();
-            if path.is_dir() {
-                depth > 0 && walk(&path, depth - 1)
-            } else {
-                path.file_name().is_some_and(|n| n != "meta.json")
-                    && e.metadata().is_ok_and(|m| m.len() > 0)
-            }
-        })
-    }
-    walk(dir, 2)
-}
-
 impl Drop for CollectionManager {
     fn drop(&mut self) {
         self.collections.clear();
@@ -1235,25 +1194,4 @@ impl Drop for CollectionManager {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_logical_clock() {
-        let mut state = ClusterState::new();
-        assert_eq!(state.logical_clock, 0);
-
-        // Tick
-        let t1 = state.tick();
-        assert_eq!(t1, 1);
-        assert_eq!(state.logical_clock, 1);
-
-        // Merge (no change)
-        state.merge(0);
-        assert_eq!(state.logical_clock, 2); // merge behaves as event (+1)
-
-        // Merge (remote is ahead)
-        state.merge(10);
-        assert_eq!(state.logical_clock, 11); // max(2, 10) + 1 = 11
-    }
-}
+mod tests;

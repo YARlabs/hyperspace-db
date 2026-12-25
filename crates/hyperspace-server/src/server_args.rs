@@ -24,7 +24,7 @@ pub struct Args {
     #[arg(long)]
     pub leader: Option<String>,
 
-    /// User ID for multi-tenant replication (if follower)
+    /// Replicate only the collections of this user (if follower)
     #[arg(long)]
     pub user_id: Option<String>,
 
@@ -32,7 +32,7 @@ pub struct Args {
     #[arg(long)]
     pub node_id: Option<String>,
 
-    /// Allow outgoing replication streams?
+    /// Serve followers (they receive the data of every tenant)
     #[arg(long, default_value = "false", env = "HS_REPLICATION_ALLOWED")]
     pub replication_allowed: bool,
 }
@@ -44,6 +44,28 @@ pub enum Commands {
         #[command(subcommand)]
         action: PluginCommands,
     },
+    /// Inspect the data directory (`HS_DATA_DIR`) or undo an upgrade
+    Data {
+        #[command(subcommand)]
+        action: DataCommands,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum DataCommands {
+    /// Show the storage format and whether a copy from before the upgrade exists
+    Status,
+    /// List the backups in `HS_BACKUP_DIR`
+    Backups,
+    /// Replace all data with a backup. Stop the server first. The data that is there now is
+    /// kept in a hidden directory
+    Restore {
+        /// Name of the backup, as `data backups` shows it
+        name: String,
+    },
+    /// Put back the data from before the upgrade, for returning to an earlier version. Stop the
+    /// server first. Later changes are kept in a hidden directory
+    Rollback,
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -55,6 +77,14 @@ pub enum PluginCommands {
         /// Optional destination .hsp file path
         #[arg(short, long)]
         out: Option<std::path::PathBuf>,
+        /// Private key file from `plugin keygen`; servers refuse unsigned packages
+        #[arg(long)]
+        sign_key: Option<std::path::PathBuf>,
+    },
+    /// Create an Ed25519 key pair for signing packages
+    Keygen {
+        /// File for the private key; the public key is printed
+        out: std::path::PathBuf,
     },
     /// Install an .hsp package file directly into plugins directory (Air-Gap or Hub)
     Install {

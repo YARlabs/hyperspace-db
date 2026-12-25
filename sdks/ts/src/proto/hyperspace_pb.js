@@ -8371,7 +8371,9 @@ proto.hyperspace.SearchTextRequest.toObject = function(includeInstance, msg) {
     hybridAlpha: jspb.Message.getFloatingPointFieldWithDefault(msg, 7, 0.0),
     includePayload: jspb.Message.getBooleanFieldWithDefault(msg, 8, false),
     componentWeightsMap: (f = msg.getComponentWeightsMap()) ? f.toObject(includeInstance, undefined) : [],
-    efSearch: jspb.Message.getFieldWithDefault(msg, 10, 0)
+    efSearch: jspb.Message.getFieldWithDefault(msg, 10, 0),
+    graphDepth: jspb.Message.getFieldWithDefault(msg, 11, 0),
+    graphLimit: jspb.Message.getFieldWithDefault(msg, 12, 0)
   };
 
   if (includeInstance) {
@@ -8453,6 +8455,14 @@ proto.hyperspace.SearchTextRequest.deserializeBinaryFromReader = function(msg, r
     case 10:
       var value = /** @type {number} */ (reader.readUint32());
       msg.setEfSearch(value);
+      break;
+    case 11:
+      var value = /** @type {number} */ (reader.readUint32());
+      msg.setGraphDepth(value);
+      break;
+    case 12:
+      var value = /** @type {number} */ (reader.readUint32());
+      msg.setGraphLimit(value);
       break;
     default:
       reader.skipField();
@@ -8546,6 +8556,20 @@ proto.hyperspace.SearchTextRequest.serializeBinaryToWriter = function(message, w
   if (f != null) {
     writer.writeUint32(
       10,
+      f
+    );
+  }
+  f = /** @type {number} */ (jspb.Message.getField(message, 11));
+  if (f != null) {
+    writer.writeUint32(
+      11,
+      f
+    );
+  }
+  f = /** @type {number} */ (jspb.Message.getField(message, 12));
+  if (f != null) {
+    writer.writeUint32(
+      12,
       f
     );
   }
@@ -8812,6 +8836,78 @@ proto.hyperspace.SearchTextRequest.prototype.clearEfSearch = function() {
  */
 proto.hyperspace.SearchTextRequest.prototype.hasEfSearch = function() {
   return jspb.Message.getField(this, 10) != null;
+};
+
+
+/**
+ * optional uint32 graph_depth = 11;
+ * @return {number}
+ */
+proto.hyperspace.SearchTextRequest.prototype.getGraphDepth = function() {
+  return /** @type {number} */ (jspb.Message.getFieldWithDefault(this, 11, 0));
+};
+
+
+/**
+ * @param {number} value
+ * @return {!proto.hyperspace.SearchTextRequest} returns this
+ */
+proto.hyperspace.SearchTextRequest.prototype.setGraphDepth = function(value) {
+  return jspb.Message.setField(this, 11, value);
+};
+
+
+/**
+ * Clears the field making it undefined.
+ * @return {!proto.hyperspace.SearchTextRequest} returns this
+ */
+proto.hyperspace.SearchTextRequest.prototype.clearGraphDepth = function() {
+  return jspb.Message.setField(this, 11, undefined);
+};
+
+
+/**
+ * Returns whether this field is set.
+ * @return {boolean}
+ */
+proto.hyperspace.SearchTextRequest.prototype.hasGraphDepth = function() {
+  return jspb.Message.getField(this, 11) != null;
+};
+
+
+/**
+ * optional uint32 graph_limit = 12;
+ * @return {number}
+ */
+proto.hyperspace.SearchTextRequest.prototype.getGraphLimit = function() {
+  return /** @type {number} */ (jspb.Message.getFieldWithDefault(this, 12, 0));
+};
+
+
+/**
+ * @param {number} value
+ * @return {!proto.hyperspace.SearchTextRequest} returns this
+ */
+proto.hyperspace.SearchTextRequest.prototype.setGraphLimit = function(value) {
+  return jspb.Message.setField(this, 12, value);
+};
+
+
+/**
+ * Clears the field making it undefined.
+ * @return {!proto.hyperspace.SearchTextRequest} returns this
+ */
+proto.hyperspace.SearchTextRequest.prototype.clearGraphLimit = function() {
+  return jspb.Message.setField(this, 12, undefined);
+};
+
+
+/**
+ * Returns whether this field is set.
+ * @return {boolean}
+ */
+proto.hyperspace.SearchTextRequest.prototype.hasGraphLimit = function() {
+  return jspb.Message.getField(this, 12) != null;
 };
 
 
@@ -11159,7 +11255,9 @@ proto.hyperspace.SearchRequest.toObject = function(includeInstance, msg) {
     componentWeightsMap: (f = msg.getComponentWeightsMap()) ? f.toObject(includeInstance, undefined) : [],
     useWave: jspb.Message.getBooleanFieldWithDefault(msg, 13, false),
     vectorF32List: (f = jspb.Message.getRepeatedFloatingPointField(msg, 14)) == null ? undefined : f,
-    efSearch: jspb.Message.getFieldWithDefault(msg, 15, 0)
+    efSearch: jspb.Message.getFieldWithDefault(msg, 15, 0),
+    graphDepth: jspb.Message.getFieldWithDefault(msg, 16, 0),
+    graphLimit: jspb.Message.getFieldWithDefault(msg, 17, 0)
   };
 
   if (includeInstance) {
@@ -11265,6 +11363,14 @@ proto.hyperspace.SearchRequest.deserializeBinaryFromReader = function(msg, reade
     case 15:
       var value = /** @type {number} */ (reader.readUint32());
       msg.setEfSearch(value);
+      break;
+    case 16:
+      var value = /** @type {number} */ (reader.readUint32());
+      msg.setGraphDepth(value);
+      break;
+    case 17:
+      var value = /** @type {number} */ (reader.readUint32());
+      msg.setGraphLimit(value);
       break;
     default:
       reader.skipField();
@@ -11393,6 +11499,20 @@ proto.hyperspace.SearchRequest.serializeBinaryToWriter = function(message, write
   if (f != null) {
     writer.writeUint32(
       15,
+      f
+    );
+  }
+  f = /** @type {number} */ (jspb.Message.getField(message, 16));
+  if (f != null) {
+    writer.writeUint32(
+      16,
+      f
+    );
+  }
+  f = /** @type {number} */ (jspb.Message.getField(message, 17));
+  if (f != null) {
+    writer.writeUint32(
+      17,
       f
     );
   }
@@ -11823,6 +11943,78 @@ proto.hyperspace.SearchRequest.prototype.clearEfSearch = function() {
  */
 proto.hyperspace.SearchRequest.prototype.hasEfSearch = function() {
   return jspb.Message.getField(this, 15) != null;
+};
+
+
+/**
+ * optional uint32 graph_depth = 16;
+ * @return {number}
+ */
+proto.hyperspace.SearchRequest.prototype.getGraphDepth = function() {
+  return /** @type {number} */ (jspb.Message.getFieldWithDefault(this, 16, 0));
+};
+
+
+/**
+ * @param {number} value
+ * @return {!proto.hyperspace.SearchRequest} returns this
+ */
+proto.hyperspace.SearchRequest.prototype.setGraphDepth = function(value) {
+  return jspb.Message.setField(this, 16, value);
+};
+
+
+/**
+ * Clears the field making it undefined.
+ * @return {!proto.hyperspace.SearchRequest} returns this
+ */
+proto.hyperspace.SearchRequest.prototype.clearGraphDepth = function() {
+  return jspb.Message.setField(this, 16, undefined);
+};
+
+
+/**
+ * Returns whether this field is set.
+ * @return {boolean}
+ */
+proto.hyperspace.SearchRequest.prototype.hasGraphDepth = function() {
+  return jspb.Message.getField(this, 16) != null;
+};
+
+
+/**
+ * optional uint32 graph_limit = 17;
+ * @return {number}
+ */
+proto.hyperspace.SearchRequest.prototype.getGraphLimit = function() {
+  return /** @type {number} */ (jspb.Message.getFieldWithDefault(this, 17, 0));
+};
+
+
+/**
+ * @param {number} value
+ * @return {!proto.hyperspace.SearchRequest} returns this
+ */
+proto.hyperspace.SearchRequest.prototype.setGraphLimit = function(value) {
+  return jspb.Message.setField(this, 17, value);
+};
+
+
+/**
+ * Clears the field making it undefined.
+ * @return {!proto.hyperspace.SearchRequest} returns this
+ */
+proto.hyperspace.SearchRequest.prototype.clearGraphLimit = function() {
+  return jspb.Message.setField(this, 17, undefined);
+};
+
+
+/**
+ * Returns whether this field is set.
+ * @return {boolean}
+ */
+proto.hyperspace.SearchRequest.prototype.hasGraphLimit = function() {
+  return jspb.Message.getField(this, 17) != null;
 };
 
 

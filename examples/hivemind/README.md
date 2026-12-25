@@ -80,6 +80,3 @@ npm run tauri build
 - **Snapshot**: Periodic serialization to `~/.hivemind/index.snap`
 - **Vector Size**: 4096 bytes (1024 dims × 4 bytes f32)
 
-## Next Steps
-
-See `TODO_ADOPTION.md` Task 3.1 for full roadmap.

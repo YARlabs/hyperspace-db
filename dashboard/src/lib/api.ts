@@ -5,7 +5,11 @@ export const api = axios.create({
 })
 
 export const setAuthToken = (token: string) => {
-    api.defaults.headers.common["x-api-key"] = token
+    if (token) {
+        api.defaults.headers.common["x-api-key"] = token
+    } else {
+        delete api.defaults.headers.common["x-api-key"]
+    }
 }
 
 api.interceptors.response.use(
@@ -29,6 +33,10 @@ export const fetchStatus = async () => {
     const res = await api.get("/status")
     return res.data
 }
+
+/** `host:port` of the gRPC API, as seen from this browser. */
+export const grpcAddress = (status?: { grpc_port?: number }) =>
+    `${window.location.hostname}:${status?.grpc_port ?? 50051}`
 
 export const fetchHealth = async () => {
     const res = await api.get("/health")
@@ -75,8 +83,8 @@ export const countFiltered = async (name: string, payload: any) => {
     return res.data
 }
 
-export const updatePayload = async (name: string, id: number, metadata: any) => {
-    const res = await api.post(`/collections/${name}/payload`, { id, metadata })
+export const updatePayload = async (name: string, id: number, metadata: any, typed_metadata?: any) => {
+    const res = await api.post(`/collections/${name}/payload`, { id, metadata, typed_metadata })
     return res.data
 }
 
@@ -115,11 +123,6 @@ export const deletePoint = async (name: string, id: number) => {
     return res.data
 }
 
-export const fetchTrajectoryHistory = async () => {
-    const res = await api.get("/admin/trajectory/history")
-    return res.data
-}
-
 export const fetchAgentRuns = async () => {
     const res = await api.get("/admin/runs")
     return res.data
@@ -130,24 +133,113 @@ export const fetchAgentRunById = async (sessionId: string) => {
     return res.data
 }
 
-export const startMigrationService = async () => {
-    const res = await api.post("/admin/migration/start")
-    return res.data
+/** `vectors` is the JSON text of the list. */
+export const insertBatch = async (name: string, vectors: string) => {
+    await api.post(`/collections/${name}/insert/batch`, `{"vectors":${vectors}}`, {
+        headers: { "Content-Type": "application/json" },
+    })
 }
 
-export const getMigrationEngineStatus = async () => {
-    const res = await api.get("/admin/migration/status")
-    return res.data
+export const createCollection = async (name: string, dimension: number, metric: string) => {
+    await api.post("/collections", { name, dimension, metric })
 }
 
-export const startMigrationTask = async (config: any) => {
-    const res = await api.post("/admin/migration/task", config)
-    return res.data
+export interface ApiKey {
+    id: string
+    user_id: string
+    role: string
+    /** Created here; the other key comes from HYPERSPACE_API_KEY and cannot be revoked. */
+    issued: boolean
 }
 
-export const getMigrationTaskStatus = async (taskId: string) => {
-    const res = await api.get(`/admin/migration/task/${taskId}`)
-    return res.data
+export const fetchApiKeys = async (): Promise<ApiKey[]> => (await api.get("/admin/keys")).data
+
+export const issueApiKey = async (userId: string, role: string): Promise<{ id: string; key: string }> =>
+    (await api.post("/admin/keys", { user_id: userId, role })).data
+
+export const revokeApiKey = async (id: string) => {
+    await api.delete(`/admin/keys/${id}`)
+}
+
+export interface TenantUsage {
+    collection_count: number
+    vector_count: number
+    disk_usage_bytes: number
+}
+
+export const fetchUsage = async (): Promise<Record<string, TenantUsage>> => (await api.get("/admin/usage")).data
+
+export interface StorageStatus {
+    storage: {
+        data_dir: string
+        format: number | null
+        written_by: string | null
+        backup: string | null
+        backup_bytes: number
+    }
+    tiering_compiled: boolean
+    backend: string
+}
+
+export const fetchStorage = async (): Promise<StorageStatus> => (await api.get("/admin/storage")).data
+
+export interface Backup {
+    name: string
+    /** Unix time, seconds. */
+    created_at: number
+    version: string
+    bytes: number
+    encrypted: boolean
+    collections: { name: string; vectors: number }[]
+}
+
+export interface Backups {
+    directory: string
+    running: boolean
+    last_error: string | null
+    backups: Backup[]
+}
+
+export const fetchBackups = async (): Promise<Backups> => (await api.get("/admin/backups")).data
+
+/** Starts one; `fetchBackups` tells when it is done. */
+export const createBackup = async () => {
+    await api.post("/admin/backups")
+}
+
+export const deleteBackup = async (name: string) => {
+    await api.delete(`/admin/backups/${name}`)
+}
+
+export const restoreFromBackup = async (backup: string, collection: string, newName: string) => {
+    await api.post(`/admin/backups/${backup}/restore`, { collection, new_name: newName })
+}
+
+export interface GraphLink {
+    source_id: number
+    target_id: number
+    relation: string
+    weight: number
+}
+
+export const fetchLinks = async (name: string, id: number): Promise<{ total: number; edges: GraphLink[] }> =>
+    (await api.get(`/collections/${name}/graph/links`, { params: { id } })).data
+
+export const linkPoints = async (name: string, link: GraphLink) => {
+    await api.post(`/collections/${name}/graph/link`, link)
+}
+
+export const unlinkPoints = async (name: string, link: GraphLink) => {
+    await api.delete(`/collections/${name}/graph/link`, { data: link })
+}
+
+/** The server's own words where it sent any. */
+export const errorText = (e: any): string => {
+    const data = e?.response?.data
+    if (typeof data === "string" && data) return data
+    if (data?.message || data?.error) return String(data.message || data.error)
+    if (e?.response?.status === 403) return "Your API key does not allow this"
+    return e?.message ?? String(e)
 }
 
 export const deleteCollection = async (name: string) => {
@@ -193,7 +285,7 @@ export const listCollectionGrants = async (name: string) => {
     return res.data
 }
 
-// Hyperspace PDK Extensions & Plugins Management (v4.2.0)
+// Hyperspace PDK Extensions & Plugins Management
 export interface ExtensionProcedureSchema {
     name: string
     description: string
@@ -294,95 +386,9 @@ export interface HubPluginCard {
     tags: string[]
 }
 
+/** The public plugin list. Fails without internet access; packages can then be uploaded by hand. */
 export const fetchHubCatalog = async (): Promise<HubPluginCard[]> => {
-    try {
-        const res = await fetch("https://the.yar.ink/v1/hub/catalog", { signal: AbortSignal.timeout(3000) })
-        if (res.ok) {
-            return await res.json()
-        }
-    } catch {
-        // Fallback catalog if offline / air-gap
-    }
-    return [
-        {
-            name: "hs-science",
-            version: "4.2.0",
-            author: "Hyperspace Authors",
-            description: "Cheminformatics (SMILES/ECFP), Reaction Möbius Algebra, Poincaré Phylogenetics, and Waddington Stability",
-            category: "Science & Bio",
-            downloads: 1420,
-            license: "Apache-2.0",
-            is_official: true,
-            tags: ["bio", "chem", "genomics", "poincare"],
-        },
-        {
-            name: "hs-graph-onto",
-            version: "4.2.0",
-            author: "Hyperspace Authors",
-            description: "Hyperbolic Knowledge Graph Completion (TransE) and Lorentz Ontological Subsumption",
-            category: "Knowledge Graphs",
-            downloads: 980,
-            license: "Apache-2.0",
-            is_official: true,
-            tags: ["kg", "ontology", "transe", "lorentz"],
-        },
-        {
-            name: "hs-risk-threat",
-            version: "4.2.0",
-            author: "Hyperspace Authors",
-            description: "Spacetime Causal Incident Forensics, MITRE ATT&CK Light Cones, and Interbank Contagion Cascades",
-            category: "Cybersecurity & Risk",
-            downloads: 2150,
-            license: "Apache-2.0",
-            is_official: true,
-            tags: ["sec", "cyber", "fin", "minkowski", "lyapunov"],
-        },
-        {
-            name: "hs-governance-ip",
-            version: "4.2.0",
-            author: "Hyperspace Authors",
-            description: "Legal Normative Hierarchies (Kelsen Pyramids), Patent Claim Scope, and Stare Decisis Precedent Consensus",
-            category: "Legal & IP",
-            downloads: 730,
-            license: "Apache-2.0",
-            is_official: true,
-            tags: ["legal", "patent", "kelsen", "stare-decisis"],
-        },
-        {
-            name: "hs-robotics-telemetry",
-            version: "4.2.0",
-            author: "Hyperspace Authors",
-            description: "High-throughput Telemetry Ingestion: Foxglove MCAP, PX4 SITL (ULog), and Isaac Sim Trajectories",
-            category: "Robotics & Sim",
-            downloads: 3100,
-            license: "Apache-2.0",
-            is_official: true,
-            tags: ["mcap", "px4", "ulog", "isaac-sim", "telemetry"],
-        },
-        {
-            name: "hs-cdc",
-            version: "4.2.0",
-            author: "Hyperspace Authors",
-            description: "Real-time CDC Connectors: PostgreSQL Logical Replication (pgoutput/wal2json) & MySQL Binlog",
-            category: "Databases & CDC",
-            downloads: 4890,
-            license: "Apache-2.0",
-            is_official: true,
-            tags: ["postgres", "mysql", "cdc", "wal2json"],
-        },
-        {
-            name: "hs-multimodal",
-            version: "4.2.0",
-            author: "Hyperspace Authors",
-            description: "On-the-fly Sensor Audio & Video Processing: CLIP Vision Embeddings, Whisper Acoustic STT, and Fusion",
-            category: "Sensors & AI",
-            downloads: 5410,
-            license: "Apache-2.0",
-            is_official: true,
-            tags: ["clip", "whisper", "vision", "audio", "sensor-fusion"],
-        },
-    ]
+    const res = await fetch("https://the.yar.ink/v1/hub/catalog", { signal: AbortSignal.timeout(5000) })
+    if (!res.ok) throw new Error(`The plugin hub answered ${res.status}`)
+    return res.json()
 }
-
-
-

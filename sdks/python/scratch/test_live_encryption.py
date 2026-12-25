@@ -2,7 +2,7 @@ import sys
 import os
 
 # Include SDK path
-sys.path.append("/Users/sergeyglukhota/Downloads/cursor-tutor/YAR_INK/hyperspace-db/sdks/python")
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
 from hyperspace import HyperspaceClient
 import grpc

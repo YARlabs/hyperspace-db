@@ -18,3 +18,9 @@ export function getActionColor(action: string): string {
     if (act.includes("SEARCH") || act.includes("COUNT") || act.includes("SCROLL")) return "text-blue-400 font-semibold";
     return "text-zinc-300";
 }
+
+export function formatBytes(bytes: number): string {
+    const units = ["B", "KB", "MB", "GB", "TB"]
+    const step = bytes > 0 ? Math.min(Math.floor(Math.log2(bytes) / 10), units.length - 1) : 0
+    return `${(bytes / 1024 ** step).toFixed(step === 0 ? 0 : 1)} ${units[step]}`
+}

@@ -1,6 +1,6 @@
 [package]
 name = "hyperspace-server"
-version = "4.2.5"
+version = "4.3.0"
 default-run = "hyperspace-server"
 edition = "2021"
 
@@ -19,34 +19,38 @@ tokio-stream = "0.1"
 rand = "0.8"
 sha2 = "0.10.9"
 hex = "0.4.3"
+# Encrypted backups; the TLS library brings it anyway.
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "alloc"] }
 clap = { version = "4.5.54", features = ["derive", "env"] }
-dotenv = "0.15.0"
+dotenvy = "0.15"
 serde = { workspace = true, features = ["derive"] }
 serde_json = "1.0.149"
 redb = "4.1.0"
 chrono = "0.4"
 base64 = "0.22"
 dashmap = "6.1.0"
+boxcar = "0.2.14"
 arc-swap = "1.7"
 axum = { version = "0.8.8", features = ["multipart"] }
-reqwest = { version = "0.11", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rust-embed = "8.11.0"
 
 mime_guess = "2.0.5"
 tower-http = { version = "0.6.8", features = ["cors", "trace", "fs"] }
 sysinfo = "0.32"
 tokio-rustls = "0.26"
-rustls-pemfile = "1.0.4"
 rustls-pki-types = "1.14"
 hyper = { version = "1.8", features = ["full"] }
 hyper-util = { version = "0.1", features = ["full"] }
 tower-service = "0.3"
 tikv-jemallocator = { version = "0.6", features = ["unprefixed_malloc_on_supported_platforms"] }
 tikv-jemalloc-ctl = "0.6"
-prometheus = { version = "0.13", features = ["process"] }
+prometheus = { version = "0.14", features = ["process"] }
 rayon = "1"
+roaring = "0.11.3"
+prost = "0.13"
 
-tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 uuid = { version = "1.7", features = ["v4", "serde"] }
 parking_lot.workspace = true
@@ -74,7 +78,7 @@ io-uring = ["hyperspace-store/io-uring"]
 # Not compiled by default — edge devices get zero cloud dependencies.
 # Enable with: cargo build --features s3-tiering
 s3-tiering = ["dep:hyperspace-tiering"]
-depin = ["dep:hyperspace-p2p", "dep:hyperspace-billing", "dep:tracing-subscriber"]
+depin = ["dep:hyperspace-p2p", "dep:hyperspace-billing"]
 
 [[bin]]
 name = "hyperspace-server"

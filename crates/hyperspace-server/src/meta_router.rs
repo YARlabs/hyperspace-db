@@ -250,11 +250,11 @@ impl MetaRouter {
             for (m_idx, macro_c) in macro_guard.iter().enumerate() {
                 let dist_sq = Self::l2_sq_centroid(query, &macro_c.centroid);
                 if macro_heap.len() < m_k {
-                    macro_heap.push((ordered_float::OrderedFloat(-dist_sq), m_idx));
+                    macro_heap.push((ordered_float::OrderedFloat(dist_sq), m_idx));
                 } else if let Some(&(top, _)) = macro_heap.peek() {
-                    if ordered_float::OrderedFloat(-dist_sq) > top {
+                    if ordered_float::OrderedFloat(dist_sq) < top {
                         macro_heap.pop();
-                        macro_heap.push((ordered_float::OrderedFloat(-dist_sq), m_idx));
+                        macro_heap.push((ordered_float::OrderedFloat(dist_sq), m_idx));
                     }
                 }
             }
@@ -277,11 +277,11 @@ impl MetaRouter {
                 if idx < guard.len() {
                     let dist_sq = Self::l2_sq_centroid(query, &guard[idx].centroid);
                     if heap.len() < probe_k {
-                        heap.push((ordered_float::OrderedFloat(-dist_sq), idx));
+                        heap.push((ordered_float::OrderedFloat(dist_sq), idx));
                     } else if let Some(&(top, _)) = heap.peek() {
-                        if ordered_float::OrderedFloat(-dist_sq) > top {
+                        if ordered_float::OrderedFloat(dist_sq) < top {
                             heap.pop();
-                            heap.push((ordered_float::OrderedFloat(-dist_sq), idx));
+                            heap.push((ordered_float::OrderedFloat(dist_sq), idx));
                         }
                     }
                 }
@@ -289,9 +289,9 @@ impl MetaRouter {
 
             let mut results: Vec<(String, PathBuf, f64)> = heap
                 .into_iter()
-                .map(|(neg_dist, idx)| {
+                .map(|(dist, idx)| {
                     let chunk = &guard[idx];
-                    (chunk.chunk_id.clone(), chunk.path.clone(), -neg_dist.0)
+                    (chunk.chunk_id.clone(), chunk.path.clone(), dist.0)
                 })
                 .collect();
 
@@ -303,21 +303,20 @@ impl MetaRouter {
         self.probe_ops
             .fetch_add(num_chunks as u64, Ordering::Relaxed);
 
-        // Min-heap trick: negate distances so BinaryHeap (max) acts as min-heap of k nearest.
-        // We keep at most `probe_k` entries.
+        // Max-heap of the `probe_k` nearest so far: the top is the farthest one kept, which
+        // is the one a nearer chunk replaces.
         let mut heap: BinaryHeap<(ordered_float::OrderedFloat<f64>, usize)> =
             BinaryHeap::with_capacity(probe_k + 1);
 
         for (idx, chunk) in guard.iter().enumerate() {
             let dist_sq = Self::l2_sq_centroid(query, &chunk.centroid);
 
-            // Push negated distance — max-heap becomes nearest-k heap.
             if heap.len() < probe_k {
-                heap.push((ordered_float::OrderedFloat(-dist_sq), idx));
+                heap.push((ordered_float::OrderedFloat(dist_sq), idx));
             } else if let Some(&(top, _)) = heap.peek() {
-                if ordered_float::OrderedFloat(-dist_sq) > top {
+                if ordered_float::OrderedFloat(dist_sq) < top {
                     heap.pop();
-                    heap.push((ordered_float::OrderedFloat(-dist_sq), idx));
+                    heap.push((ordered_float::OrderedFloat(dist_sq), idx));
                 }
             }
         }
@@ -325,43 +324,14 @@ impl MetaRouter {
         // Collect in nearest-first order.
         let mut results: Vec<(String, PathBuf, f64)> = heap
             .into_iter()
-            .map(|(neg_dist, idx)| {
+            .map(|(dist, idx)| {
                 let chunk = &guard[idx];
-                (chunk.chunk_id.clone(), chunk.path.clone(), -neg_dist.0)
+                (chunk.chunk_id.clone(), chunk.path.clone(), dist.0)
             })
             .collect();
 
         results.sort_by(|a, b| a.2.total_cmp(&b.2));
         results
-    }
-
-    /// Computes centroid of a batch of f64 vectors.
-    /// Returns None if `vectors` is empty.
-    /// Called by Flush Worker at segment sealing time.
-    #[allow(dead_code)]
-    pub fn compute_centroid(vectors: &[Vec<f64>]) -> Option<Vec<f64>> {
-        if vectors.is_empty() || vectors[0].is_empty() {
-            return None;
-        }
-        let dim = vectors[0].len();
-        let mut centroid = vec![0.0f64; dim];
-        for vec in vectors {
-            for (c, &v) in centroid.iter_mut().zip(vec.iter()) {
-                *c += v;
-            }
-        }
-        let n = vectors.len() as f64;
-        for c in &mut centroid {
-            *c /= n;
-        }
-        Some(centroid)
-    }
-
-    /// Streaming centroid accumulator — avoids holding all vectors in memory.
-    /// Add each vector incrementally, then call `finish()`.
-    #[allow(dead_code)]
-    pub fn centroid_accumulator(dim: usize) -> CentroidAccumulator {
-        CentroidAccumulator::new(dim)
     }
 
     #[inline]
@@ -373,18 +343,6 @@ impl MetaRouter {
                 d * d
             })
             .sum()
-    }
-
-    /// Telemetry: average number of chunks accessed per query.
-    /// Exposed via Dashboard metrics API (Task 4.1).
-    #[allow(dead_code)]
-    pub fn avg_chunks_per_query(&self, probe_k: usize) -> f64 {
-        let queries = self.query_count.load(Ordering::Relaxed);
-        if queries == 0 {
-            return 0.0;
-        }
-        // Each query probes min(probe_k, total_chunks) chunks.
-        probe_k.min(self.chunk_count()) as f64
     }
 }
 
@@ -432,13 +390,6 @@ impl CentroidAccumulator {
         let n = self.count as f64;
         Some(self.sum.into_iter().map(|s| s / n).collect())
     }
-
-    /// Number of vectors accumulated so far.
-    /// Used when building segment metadata during flush.
-    #[allow(dead_code)]
-    pub fn count(&self) -> u64 {
-        self.count
-    }
 }
 
 // ─── Tests ─────────────────────────────────────────────────────────────────
@@ -475,6 +426,24 @@ mod tests {
         // Query close to chunk_c
         let results = router.route(&[9.9, 9.9, 9.9, 9.9], 1);
         assert_eq!(results[0].0, "chunk_c");
+    }
+
+    #[test]
+    fn route_keeps_the_nearest_chunks_in_any_order() {
+        // Regression: the heap used to evict the nearest chunk instead of the farthest.
+        for flip in [false, true] {
+            let router = MetaRouter::new();
+            for i in 0..20 {
+                let v = if flip { 19 - i } else { i };
+                router.register(make_meta(&format!("c{v}"), f64::from(v)));
+            }
+            let ids: Vec<String> = router
+                .route(&[7.1; 4], 3)
+                .into_iter()
+                .map(|r| r.0)
+                .collect();
+            assert_eq!(ids, ["c7", "c8", "c6"], "flip={flip}");
+        }
     }
 
     #[test]

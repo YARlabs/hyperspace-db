@@ -1,23 +1,37 @@
-export interface VectorData {
-    id: string | number;
-    vector: number[];
-    metadata: Record<string, any>;
+export type Json = string | number | boolean | null | Json[] | { [key: string]: Json }
+
+export interface SourcePoint {
+    id: string | number
+    vector: number[]
+    metadata: Record<string, Json>
 }
 
-export interface CollectionSchema {
-    dimension: number;
-    metric: 'cosine' | 'l2' | 'ip' | 'lorentz' | 'poincare';
-    count?: number;
+export interface SourceInfo {
+    /** 0 when the source does not tell; the first vector decides then. */
+    dimension: number
+    /** Name used by HyperspaceDB, or `null` with `sourceMetric` saying what the source has. */
+    metric: string | null
+    sourceMetric: string
+    /** Number of points, if the source can tell. */
+    count?: number
 }
 
-export interface MigrationProgress {
-    totalVectors: number;
-    migratedVectors: number;
-    batchesProcessed: number;
-    status: 'idle' | 'running' | 'completed' | 'failed';
-    error?: string;
-    startTime?: Date;
-    endTime?: Date;
+export interface Source {
+    inspect(): Promise<SourceInfo>
+    batches(size: number): AsyncGenerator<SourcePoint[]>
 }
 
-export type ProgressCallback = (progress: MigrationProgress) => void;
+export interface SourceOptions {
+    url: string
+    apiKey?: string
+    collection: string
+    /** Name of the vector to copy when points have several. */
+    vector?: string
+    /** Pinecone namespace, Weaviate tenant. */
+    namespace?: string
+    /** Chroma `tenant/database`, Milvus database. */
+    database?: string
+}
+
+/** An error the user can act on; shown without a stack trace. */
+export class UserError extends Error {}

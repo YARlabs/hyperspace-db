@@ -1,4 +1,6 @@
 import { useState } from "react"
+import { useQuery } from "@tanstack/react-query"
+import { fetchStatus, grpcAddress } from "@/lib/api"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
@@ -120,10 +122,8 @@ function Step({ number, title, children }: { number: number; title: string; chil
 }
 
 export function AgentSkillsPage() {
-    const isLocal = window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1"
-    const host = isLocal
-        ? "localhost:50051"
-        : window.location.hostname
+    const { data: status } = useQuery({ queryKey: ["status"], queryFn: fetchStatus })
+    const host = grpcAddress(status)
     const apiKey = localStorage.getItem("hyperspace_api_key") || "YOUR_API_KEY"
 
     const mcpConfig = JSON.stringify({

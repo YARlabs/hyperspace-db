@@ -1,7 +1,23 @@
 #!/bin/bash
 set -e
 
-VERSION="${1:-4.2.3}"
+# The version of the server, unless given
+CURRENT=$(sed -n 's/^version *= *"\(.*\)"$/\1/p' crates/hyperspace-server/Cargo.toml | head -1)
+VERSION="${1:-$CURRENT}"
+if [ "$VERSION" != "$CURRENT" ]; then
+    echo "❌ The server has version $CURRENT, not $VERSION"
+    exit 1
+fi
+if [ -n "$(git status --porcelain)" ]; then
+    echo "❌ Commit your changes first: the release must be the tagged commit"
+    exit 1
+fi
+# CI has to see the commit before anything is published
+git fetch --quiet origin main
+if [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]; then
+    echo "❌ HEAD is not origin/main. Run 'git push origin main' and wait for a green CI first"
+    exit 1
+fi
 
 OS=$(uname -s | tr '[:upper:]' '[:lower:]')
 ARCH=$(uname -m)
@@ -10,18 +26,9 @@ ARCHIVE_NAME="hyperspace-db-v$VERSION-$OS-$ARCH.tar.gz"
 echo "🚀 Publishing HyperspaceDB v$VERSION..."
 echo "ℹ️  Host: $OS-$ARCH"
 
-# Sync VERSION in Dockerfiles
-echo "🔄 Synchronizing version v$VERSION in Dockerfiles..."
-for df in Dockerfile Dockerfile.amd64 Dockerfile.arm64 Dockerfile.embed Dockerfile.saas; do
-    if [ -f "$df" ]; then
-        sed -i.bak -E "s/ARG VERSION=[0-9.]+/ARG VERSION=$VERSION/g" "$df" 2>/dev/null || true
-        rm -f "${df}.bak"
-    fi
-done
-
 # 0. Build Dashboard UI (embedded via rust-embed into hyperspace-server)
 echo "🎨 Building Dashboard UI (including PDK Plugins Workbench)..."
-(cd dashboard && npm run build)
+(cd dashboard && npm ci && npm run lint && npm test && npm run build)
 
 # 1. External PDK Plugins are decoupled and distributed via Hyperspace Hub
 # (Installed dynamically via 'hyperspace plugin install <plugin-id>')
@@ -29,13 +36,16 @@ echo "🎨 Building Dashboard UI (including PDK Plugins Workbench)..."
 # 2. Run Quality Checks (Sync with CI)
 echo "🧪 Running Quality Checks..."
 cargo fmt --all -- --check || { echo "❌ Formatting errors found! Run 'cargo fmt --all' to fix."; exit 1; }
-cargo clippy --all-targets --all-features -- -D warnings || { echo "❌ Clippy warnings found!"; exit 1; }
-cargo clippy --tests --workspace -- -W clippy::pedantic || { echo "❌ Clippy pedantic warnings found!"; exit 1; }
-cargo test --workspace --release || { echo "❌ Tests failed!"; exit 1; }
+# Not --all-features: `cuda` downloads binaries that exist only for some hosts. Same list as in CI,
+# without io-uring, which is for Linux
+cargo clippy --workspace --all-targets \
+    --features hyperspace-server/s3-tiering,hyperspace-server/depin,hyperspace-server/nightly-simd,hyperspace-sdk/embedders,hyperspace-sdk/local-onnx,hyperspace-sdk/huggingface \
+    -- -D warnings || { echo "❌ Clippy warnings found!"; exit 1; }
+cargo test --locked --workspace --release || { echo "❌ Tests failed!"; exit 1; }
 
 # 3. Build Release Binaries
 echo "🔨 Building Release Binaries (hyperspace-server, hyperspace-cli)..."
-cargo build --release -p hyperspace-server -p hyperspace-cli
+cargo build --locked --release -p hyperspace-server -p hyperspace-cli
 
 # Use target directory for staging (cleaner)
 STAGING_DIR="target/release_pkg"
@@ -78,6 +88,7 @@ if docker buildx version >/dev/null 2>&1; then
     echo "⚡ Building & Pushing SaaS Image (AMD64 optimized, s3-tiering, PDK & external plugins)..."
     docker buildx build --platform linux/amd64 \
         --build-arg VERSION="$VERSION" \
+        --build-arg HS_PLUGIN_TRUSTED_KEYS="${HS_PLUGIN_TRUSTED_KEYS:-}" \
         -f Dockerfile.saas \
         -t glukhota/hyperspace-db:latest-saas \
         -t glukhota/hyperspace-db:${VERSION}-saas \
@@ -102,15 +113,16 @@ echo "✅ Docker images pushed."
 
 # 6. Git Release
 echo "🐙 Deploying to GitHub..."
-git add .
-git commit -m "chore: release v$VERSION artifacts" || echo "Nothing to commit"
 git push origin HEAD
-if git rev-parse "v$VERSION" >/dev/null 2>&1; then
-    echo "ℹ️  Tag v$VERSION already exists. Skipping tag creation."
-else
-    git tag "v$VERSION"
-fi
-git push origin "v$VERSION"
+# Full names: a branch may be called like the tag. The Go module in sdks/go needs a tag with its path
+for tag in "v$VERSION" "sdks/go/v$VERSION"; do
+    if git rev-parse --verify --quiet "refs/tags/$tag" >/dev/null; then
+        echo "ℹ️  Tag $tag already exists. Skipping tag creation."
+    else
+        git tag "$tag" HEAD
+    fi
+    git push origin "refs/tags/$tag"
+done
 echo "✅ GitHub release deployed."
 
 echo "🎉 Release v$VERSION Complete! All artifacts published."

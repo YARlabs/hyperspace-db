@@ -25,6 +25,12 @@ function projectToBall(x: number[], c: number): number[] {
     return x.map(v => v * s);
 }
 
+/** 1 for vectors inside the unit ball, otherwise a curvature so small that space is flat for them. */
+export function fittingCurvature(vectors: number[][]): number {
+    const largest = vectors.reduce((max, v) => Math.max(max, normSq(v)), 0);
+    return largest < 1 - 1e-6 ? 1 : 1e-6 / largest;
+}
+
 export function mobiusAdd(x: number[], y: number[], c: number = 1.0): number[] {
     if (x.length !== y.length) throw new Error("Dimension mismatch");
     if (c <= 0.0) throw new Error("Curvature c must be > 0");

@@ -167,11 +167,11 @@ impl HierarchicalSuperKMeans {
         assert!(config.iters_meso > 0, "iters_meso must be positive");
         assert!(config.iters_fine > 0, "iters_fine must be positive");
 
-        let pruner = Arc::new(ADSamplingPruner::new(
+        let pruner = ADSamplingPruner::shared(
             dimensionality,
             HIERARCHICAL_PRUNER_INITIAL_THRESHOLD,
             config.base.seed,
-        ));
+        );
 
         // Placeholder until `train` replaces it with the fine-centroid model.
         let base = Self::new_superkmeans(

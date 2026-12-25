@@ -1,3 +1,4 @@
+import { ask, notify } from "@/lib/dialogs"
 import { useState, useEffect } from "react"
 import { useQuery, useMutation } from "@tanstack/react-query"
 import { api } from "@/lib/api"
@@ -9,8 +10,8 @@ import { Button } from "@/components/ui/button"
 import { Label } from "@/components/ui/label"
 import { Input } from "@/components/ui/input"
 import { useSearchParams } from "react-router-dom"
-import { Code, Play, AlertCircle, ChevronLeft, ChevronRight, Edit3, Trash2, Hash, FileJson, Download, Plus, Database, Info, Layers } from "lucide-react"
-import { scrollCollection, countFiltered, updatePayload, insertVector, deletePoint } from "@/lib/api"
+import { Code, Play, AlertCircle, ChevronLeft, ChevronRight, Edit3, Search, Trash2, Hash, FileJson, Download, Plus, Database, Info, Layers } from "lucide-react"
+import { errorText, scrollCollection, countFiltered, updatePayload, insertVector, deletePoint } from "@/lib/api"
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter, DialogDescription, DialogTrigger } from "@/components/ui/dialog"
 import { Badge } from "@/components/ui/badge"
 import { Switch } from "@/components/ui/switch"
@@ -19,7 +20,9 @@ import { useQueryClient } from "@tanstack/react-query"
 export function DataExplorerPage() {
     const [searchParams, setSearchParams] = useSearchParams()
     const initialCol = searchParams.get("collection") || ""
-    const [selectedCollection, setSelectedCollection] = useState(initialCol)
+    const [chosen, setChosen] = useState(initialCol)
+    const [tab, setTab] = useState("raw")
+    const [query, setQuery] = useState<number[] | null>(null)
 
     const { data: collections } = useQuery({
         queryKey: ['collections'],
@@ -27,17 +30,14 @@ export function DataExplorerPage() {
     })
 
     const handleSelect = (val: string) => {
-        setSelectedCollection(val)
+        setChosen(val)
+        setQuery(null)
         setSearchParams({ collection: val })
     }
 
-    // Auto-select first if none selected
-    useEffect(() => {
-        if (!selectedCollection && collections && collections.length > 0) {
-            const first = typeof collections[0] === 'string' ? collections[0] : collections[0].name
-            handleSelect(first)
-        }
-    }, [collections, selectedCollection])
+    // The first one until another is chosen
+    const first = collections?.[0]
+    const selectedCollection: string = chosen || (typeof first === 'string' ? first : first?.name) || ""
 
     const currentCollectionInfo = collections?.find((c: any) => (typeof c === 'string' ? c : c.name) === selectedCollection);
     const privilege = typeof currentCollectionInfo === 'string' ? 'Admin' : (currentCollectionInfo?.privilege || 'Admin');
@@ -95,18 +95,26 @@ export function DataExplorerPage() {
             </div>
 
             {selectedCollection ? (
-                <Tabs defaultValue="raw" className="flex-1 flex flex-col space-y-4">
+                <Tabs value={tab} onValueChange={setTab} className="flex-1 flex flex-col space-y-4">
                     <TabsList>
                         <TabsTrigger value="raw">Raw Data Table</TabsTrigger>
                         <TabsTrigger value="playground">Search Playground</TabsTrigger>
                     </TabsList>
 
                     <TabsContent value="raw" className="flex-1 overflow-hidden">
-                        <RawDataView collection={selectedCollection} privilege={privilege} />
+                        <RawDataView
+                            key={selectedCollection}
+                            collection={selectedCollection}
+                            privilege={privilege}
+                            onFindSimilar={(vector) => {
+                                setQuery(vector)
+                                setTab("playground")
+                            }}
+                        />
                     </TabsContent>
 
                     <TabsContent value="playground" className="flex-1">
-                        <SearchPlayground collection={selectedCollection} />
+                        <SearchPlayground key={selectedCollection} collection={selectedCollection} query={query} />
                     </TabsContent>
                 </Tabs>
             ) : (
@@ -118,7 +126,7 @@ export function DataExplorerPage() {
     )
 }
 
-function RawDataView({ collection, privilege }: { collection: string, privilege: string }) {
+function RawDataView({ collection, privilege, onFindSimilar }: { collection: string, privilege: string, onFindSimilar: (vector: number[]) => void }) {
     const [page, setPage] = useState(0)
     const [limit] = useState(50)
     const [isEditing, setIsEditing] = useState<any>(null)
@@ -131,12 +139,12 @@ function RawDataView({ collection, privilege }: { collection: string, privilege:
             queryClient.invalidateQueries({ queryKey: ['count', collection] })
         },
         onError: (err: any) => {
-            alert("Failed to delete point: " + (err.message || err))
+            notify("Not deleted: " + errorText(err))
         }
     })
 
-    const handleDelete = (id: number) => {
-        if (confirm(`Are you sure you want to delete vector ID ${id}?`)) {
+    const handleDelete = async (id: number) => {
+        if (await ask("Delete point", `Deletes point ${id} for good.`)) {
             deletePointMutation.mutate(id)
         }
     }
@@ -161,7 +169,7 @@ function RawDataView({ collection, privilege }: { collection: string, privilege:
                 <div>
                     <CardTitle>Vector Scanner</CardTitle>
                     <CardDescription>
-                        Displaying {page * limit + 1}-{Math.min((page + 1) * limit, totalCount)} of {totalCount} vectors
+                        Displaying {totalCount ? page * limit + 1 : 0}-{Math.min((page + 1) * limit, totalCount)} of {totalCount} vectors
                     </CardDescription>
                 </div>
                 <div className="flex gap-2">
@@ -182,14 +190,14 @@ function RawDataView({ collection, privilege }: { collection: string, privilege:
                                 <TableHead>Vector (Prefix)</TableHead>
                                 <TableHead>Metadata</TableHead>
                                 <TableHead>Payload (Disk)</TableHead>
-                                {privilege !== "ReadOnly" && <TableHead className="w-[50px]"></TableHead>}
+                                <TableHead className="w-[50px]"></TableHead>
                             </TableRow>
                         </TableHeader>
                         <TableBody>
                             {isLoading ? (
-                                <TableRow><TableCell colSpan={privilege === "ReadOnly" ? 4 : 5} className="text-center h-24"><div className="animate-pulse">Loading data plane...</div></TableCell></TableRow>
+                                <TableRow><TableCell colSpan={5} className="text-center h-24"><div className="animate-pulse">Loading data plane...</div></TableCell></TableRow>
                             ) : (!items || items.length === 0) ? (
-                                <TableRow><TableCell colSpan={privilege === "ReadOnly" ? 4 : 5} className="text-center h-24 text-muted-foreground">No vectors found</TableCell></TableRow>
+                                <TableRow><TableCell colSpan={5} className="text-center h-24 text-muted-foreground">No vectors found</TableCell></TableRow>
                             ) : (
                                 items.map((item: any) => {
                                     // Handle both [id, vec, meta] and {id, vector, metadata} formats
@@ -206,7 +214,7 @@ function RawDataView({ collection, privilege }: { collection: string, privilege:
                                             </TableCell>
                                             <TableCell>
                                                 <div className="flex flex-wrap gap-1">
-                                                    {Object.entries(meta).map(([k, v]: any) => (
+                                                    {Object.entries(meta).filter(([k]) => !(k in typedMeta)).map(([k, v]: any) => (
                                                         <Badge key={k} variant="secondary" className="text-[9px] bg-blue-500/10 text-blue-400 border-blue-500/20">
                                                             {k}: {v}
                                                         </Badge>
@@ -229,21 +237,24 @@ function RawDataView({ collection, privilege }: { collection: string, privilege:
                                                         </Button>
                                                     </div>
                                                 ) : (
-                                                    <span className="text-[10px] text-zinc-600 italic">RAM Only</span>
+                                                    <span className="text-[10px] text-zinc-600">—</span>
                                                 )}
                                             </TableCell>
-                                            {privilege !== "ReadOnly" && (
-                                                <TableCell>
-                                                    <div className="flex items-center gap-1">
-                                                        <Button variant="ghost" size="icon" className="h-7 w-7 text-zinc-500 hover:text-white" onClick={() => setIsEditing({ id, meta, typedMeta })}>
+                                            <TableCell>
+                                                <div className="flex items-center gap-1">
+                                                    <Button variant="ghost" size="icon" title="Find similar" aria-label="Find similar" className="h-7 w-7 text-zinc-500 hover:text-white" onClick={() => onFindSimilar(vec)}>
+                                                        <Search className="h-3 w-3" />
+                                                    </Button>
+                                                    {privilege !== "ReadOnly" && (<>
+                                                        <Button variant="ghost" size="icon" title="Edit metadata" aria-label="Edit metadata" className="h-7 w-7 text-zinc-500 hover:text-white" onClick={() => setIsEditing({ id, meta, typedMeta })}>
                                                             <Edit3 className="h-3 w-3" />
                                                         </Button>
-                                                        <Button variant="ghost" size="icon" className="h-7 w-7 text-zinc-500 hover:text-red-400" onClick={() => handleDelete(id)}>
+                                                        <Button variant="ghost" size="icon" title="Delete" aria-label="Delete" className="h-7 w-7 text-zinc-500 hover:text-red-400" onClick={() => handleDelete(id)}>
                                                             <Trash2 className="h-3 w-3" />
                                                         </Button>
-                                                    </div>
-                                                </TableCell>
-                                            )}
+                                                    </>)}
+                                                </div>
+                                            </TableCell>
                                         </TableRow>
                                     );
                                 })
@@ -267,11 +278,27 @@ function RawDataView({ collection, privilege }: { collection: string, privilege:
     )
 }
 
+/** Numbers, booleans and keys that already have a type go to the typed metadata. */
+function splitMetadata(data: Record<string, unknown>, known: Record<string, unknown> = {}) {
+    const plain: Record<string, string> = {}
+    const typed: Record<string, unknown> = {}
+    for (const [key, value] of Object.entries(data)) {
+        if (typeof value === "object") throw new Error(`"${key}" must be a string, number or boolean`)
+        if (typeof value === "string" && !(key in known)) plain[key] = value
+        else typed[key] = value
+    }
+    return { plain, typed }
+}
+
 function MetadataEditorDialog({ open, onOpenChange, point, collection, onSuccess }: any) {
-    const [metadata, setMetadata] = useState<string>(JSON.stringify(point.meta, null, 2))
+    const [metadata, setMetadata] = useState<string>(JSON.stringify({ ...point.meta, ...point.typedMeta }, null, 2))
 
     const mutation = useMutation({
-        mutationFn: (data: any) => updatePayload(collection, point.id, data),
+        meta: { inline: true },
+        mutationFn: (data: Record<string, unknown>) => {
+            const { plain, typed } = splitMetadata(data, point.typedMeta)
+            return updatePayload(collection, point.id, plain, typed)
+        },
         onSuccess: () => {
             onOpenChange(false)
             onSuccess()
@@ -283,7 +310,7 @@ function MetadataEditorDialog({ open, onOpenChange, point, collection, onSuccess
             <DialogContent className="sm:max-w-[425px] bg-zinc-950 border-white/10">
                 <DialogHeader>
                     <DialogTitle>Edit Metadata: Point {point.id}</DialogTitle>
-                    <DialogDescription>Update metadata for this vector node. Currently supports legacy string-map format.</DialogDescription>
+                    <DialogDescription>Values are strings, numbers or booleans. Keys left out here keep their value.</DialogDescription>
                 </DialogHeader>
                 <div className="grid gap-4 py-4">
                     <div className="space-y-2">
@@ -294,14 +321,15 @@ function MetadataEditorDialog({ open, onOpenChange, point, collection, onSuccess
                             onChange={(e) => setMetadata(e.target.value)}
                         />
                     </div>
+                    {mutation.error && <p className="text-sm text-destructive">{errorText(mutation.error)}</p>}
                 </div>
                 <DialogFooter>
                     <Button variant="outline" onClick={() => onOpenChange(false)} className="border-white/10">Cancel</Button>
                     <Button onClick={() => {
                         try {
                             mutation.mutate(JSON.parse(metadata))
-                        } catch (e) {
-                            alert("Invalid JSON")
+                        } catch {
+                            notify("Invalid JSON")
                         }
                     }} disabled={mutation.isPending}>
                         {mutation.isPending ? "Updating..." : "Save Changes"}
@@ -312,8 +340,8 @@ function MetadataEditorDialog({ open, onOpenChange, point, collection, onSuccess
     )
 }
 
-function SearchPlayground({ collection }: { collection: string }) {
-    const [vectorInput, setVectorInput] = useState("[0.1, 0.2, 0.3]")
+function SearchPlayground({ collection, query }: { collection: string, query: number[] | null }) {
+    const [vectorInput, setVectorInput] = useState(query ? JSON.stringify(query) : "")
     const [topK, setTopK] = useState("5")
     const [exactFilterJson, setExactFilterJson] = useState("{}")
     const [complexFiltersJson, setComplexFiltersJson] = useState("[]")
@@ -348,6 +376,15 @@ function SearchPlayground({ collection }: { collection: string }) {
     const mrlDim = typeof currentInfo === 'object'
         ? (currentInfo?.dimension ?? currentInfo?.schema?.components?.map((c: any) => c.full_dimension).reduce((a: number, b: number) => a + b, 0))
         : undefined
+    // Start with a vector that fits the collection.
+    const { data: sample } = useQuery({
+        queryKey: ['sample', collection],
+        queryFn: () => scrollCollection(collection, { limit: 1, offset: 0 }),
+    })
+    useEffect(() => {
+        if (sample?.[0]?.vector) setVectorInput((v) => v || JSON.stringify(sample[0].vector))
+    }, [sample])
+
     const mrlTopK = typeof currentInfo === 'object'
         ? (currentInfo?.mrl_rerank_top_k ?? currentInfo?.schema?.cascade_pipeline?.mrl_layer?.rerank_top_k)
         : undefined
@@ -364,7 +401,7 @@ function SearchPlayground({ collection }: { collection: string }) {
             setRes(payload)
             setError("")
         },
-        onError: (err: any) => { setError(err.message || "Search Failed"); setRes(null) }
+        onError: (err: any) => { setError(errorText(err)); setRes(null) }
     })
 
     const traverseMutation = useMutation({
@@ -374,7 +411,7 @@ function SearchPlayground({ collection }: { collection: string }) {
             setError("")
         },
         onError: (err: any) => {
-            setError(err.message || "Traverse failed")
+            setError(errorText(err))
             setGraphRes(null)
         }
     })
@@ -411,6 +448,7 @@ function SearchPlayground({ collection }: { collection: string }) {
         const nodes = Number(graphNodes)
         if (Number.isNaN(sid) || Number.isNaN(layer) || Number.isNaN(depth) || Number.isNaN(nodes)) {
             setError("Graph inputs must be valid numbers")
+            return
         }
         try {
             const parsedExact = JSON.parse(exactFilterJson)
@@ -659,7 +697,7 @@ function ResultsTable({ results }: { results: any[] }) {
             <TableHeader>
                 <TableRow className="border-white/5 bg-zinc-900/50">
                     <TableHead>ID</TableHead>
-                    <TableHead>Score</TableHead>
+                    <TableHead title="Lower is closer">Distance</TableHead>
                     <TableHead>Metadata</TableHead>
                     <TableHead>Payload</TableHead>
                 </TableRow>
@@ -668,15 +706,15 @@ function ResultsTable({ results }: { results: any[] }) {
                 {results.map((r: any) => (
                     <TableRow key={r.id} className="border-white/5 hover:bg-white/5">
                         <TableCell className="font-mono text-xs">{r.id}</TableCell>
-                        <TableCell className="font-mono text-green-400 font-bold text-xs">{(1 - Number(r.distance)).toFixed(4)}</TableCell>
+                        <TableCell className="font-mono text-green-400 font-bold text-xs">{Number(r.distance).toFixed(4)}</TableCell>
                         <TableCell className="align-top">
                             <div className="flex flex-wrap gap-1 max-w-[200px]">
-                                {Object.entries(r.metadata || {}).map(([k, v]: any) => (
+                                {Object.entries(r.metadata || {}).filter(([k]) => !(k in (r.typed_metadata || {}))).map(([k, v]: any) => (
                                     <Badge key={k} variant="outline" className="text-[9px] border-white/10 text-zinc-400">{k}: {v}</Badge>
                                 ))}
-                                {Object.entries(r.typed_metadata || {}).map(([k]: any) => (
+                                {Object.entries(r.typed_metadata || {}).map(([k, v]: any) => (
                                     <Badge key={k} variant="outline" className="text-[9px] border-purple-500/30 text-purple-400">
-                                        <Hash className="w-2 h-2 mr-1" /> {k}
+                                        <Hash className="w-2 h-2 mr-1" /> {k}: {JSON.stringify(v)}
                                     </Badge>
                                 ))}
                             </div>
@@ -699,7 +737,7 @@ function ResultsTable({ results }: { results: any[] }) {
 
 const downloadPayload = (id: number, payload: string) => {
     try {
-        const blob = new Blob([atob(payload)], { type: 'application/octet-stream' });
+        const blob = new Blob([Uint8Array.from(atob(payload), (c) => c.charCodeAt(0))], { type: 'application/octet-stream' });
         const url = window.URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
@@ -707,9 +745,8 @@ const downloadPayload = (id: number, payload: string) => {
         document.body.appendChild(a);
         a.click();
         window.URL.revokeObjectURL(url);
-    } catch (e) {
-        // Fallback: if not base64, show in alert
-        alert("Payload (Plain text): " + payload);
+    } catch {
+        notify(payload); // plain text, not base64
     }
 }
 
@@ -722,6 +759,7 @@ function InsertVectorDialog({ collection }: { collection: string }) {
     const queryClient = useQueryClient()
 
     const mutation = useMutation({
+        meta: { inline: true },
         mutationFn: (data: any) => insertVector(collection, data),
         onSuccess: () => {
             setOpen(false)
@@ -729,6 +767,7 @@ function InsertVectorDialog({ collection }: { collection: string }) {
             setVector("[]")
             setMetadata("{}")
             setPayload("")
+            mutation.reset()
             queryClient.invalidateQueries({ queryKey: ['scroll', collection] })
             queryClient.invalidateQueries({ queryKey: ['count', collection] })
         }
@@ -736,14 +775,16 @@ function InsertVectorDialog({ collection }: { collection: string }) {
 
     const handleInsert = () => {
         try {
+            const { plain, typed } = splitMetadata(JSON.parse(metadata))
             mutation.mutate({
                 id: parseInt(id),
                 vector: JSON.parse(vector),
-                metadata: JSON.parse(metadata),
+                metadata: plain,
+                typed_metadata: typed,
                 payload: payload || undefined
             })
         } catch (e: any) {
-            alert("Invalid JSON: " + e.message)
+            notify("Invalid JSON: " + e.message)
         }
     }
 
@@ -800,6 +841,7 @@ function InsertVectorDialog({ collection }: { collection: string }) {
                         />
                     </div>
                 </div>
+                {mutation.error && <p className="text-sm text-destructive">{errorText(mutation.error)}</p>}
                 <DialogFooter>
                     <Button variant="ghost" onClick={() => setOpen(false)}>Cancel</Button>
                     <Button onClick={handleInsert} disabled={!id || mutation.isPending} className="bg-emerald-600 hover:bg-emerald-700">

@@ -6,7 +6,7 @@ import (
 
 	"google.golang.org/grpc/metadata"
 
-	pb "github.com/yarlabs/hyperspace-sdk-go/proto"
+	pb "github.com/YARlabs/hyperspace-db/sdks/go/v4/proto"
 )
 
 func TestBuildSearchRequestEfSearch(t *testing.T) {

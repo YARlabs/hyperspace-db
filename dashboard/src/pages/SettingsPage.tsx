@@ -1,11 +1,13 @@
 import { useQuery } from "@tanstack/react-query"
-import { api, fetchStatus, fetchLogs } from "@/lib/api"
+import { fetchStatus, fetchLogs, grpcAddress } from "@/lib/api"
+import { ApiKeysTab } from "@/components/ApiKeysTab"
+import { StorageTab } from "@/components/StorageTab"
 import { getActionColor } from "@/lib/utils"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
-import { Card, CardContent, CardHeader, CardTitle, CardDescription, CardFooter } from "@/components/ui/card"
+import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { ScrollArea } from "@/components/ui/scroll-area"
-import { Copy, Download, Archive, RefreshCw, HardDrive, Settings, Code, Terminal, Cloud } from "lucide-react"
+import { Copy, HardDrive, KeyRound, Settings, Code, Terminal } from "lucide-react"
 import { FALLBACK_QUANTIZATION_MODES, bytesPerVector, type QuantizationMode } from "@/lib/quantization"
 
 const ENGINE_TUNABLES: { key: string; env: string; help: string }[] = [
@@ -31,40 +33,22 @@ const ENGINE_TUNABLES: { key: string; env: string; help: string }[] = [
 export function SettingsPage() {
     const { data: status } = useQuery({ queryKey: ['status'], queryFn: fetchStatus })
     const apiKey = localStorage.getItem("hyperspace_api_key") || "YOUR_KEY"
-
-    const handleVacuum = async () => {
-        try {
-            const resp = await api.post('/admin/vacuum')
-            alert(`Vacuum Triggered: ${resp.data.message || 'Success'}`)
-        } catch (e: any) {
-            const msg = e.response?.data?.message || e.message
-            alert(`Vacuum Failed: ${msg}`)
-        }
-    }
-
-    const handleSnapshot = async () => {
-        try {
-            const resp = await api.post('/admin/snapshot')
-            alert(`Snapshot Created: ${resp.data.message || 'Success'}`)
-        } catch (e: any) {
-            const msg = e.response?.data?.message || e.message
-            alert(`Snapshot Failed: ${msg}`)
-        }
-    }
+    const isAdmin = status?.user?.role?.toLowerCase() === "admin"
 
     return (
         <div className="space-y-6 fade-in">
             <div>
                 <h1 className="text-3xl font-bold tracking-tight text-white mb-2">Control Plane</h1>
-                <p className="text-muted-foreground">Manage system configuration, storage tiers, and SDK integrations.</p>
+                <p className="text-muted-foreground">API keys, storage, configuration and client snippets.</p>
             </div>
 
             <Tabs defaultValue="integration" className="w-full">
-                <TabsList className="grid w-full grid-cols-4 bg-zinc-950/50 border border-white/5 mb-6">
+                <TabsList className="flex w-full flex-wrap h-auto justify-start bg-zinc-950/50 border border-white/5 mb-6">
                     <TabsTrigger value="integration" className="data-[state=active]:bg-zinc-800"><Code className="w-4 h-4 mr-2" /> SDK & Integration</TabsTrigger>
-                    <TabsTrigger value="config" className="data-[state=active]:bg-zinc-800"><Settings className="w-4 h-4 mr-2" /> Dynamic Config</TabsTrigger>
-                    <TabsTrigger value="storage" className="data-[state=active]:bg-zinc-800"><HardDrive className="w-4 h-4 mr-2" /> Storage & S3</TabsTrigger>
-                    <TabsTrigger value="logs" className="data-[state=active]:bg-zinc-800"><Terminal className="w-4 h-4 mr-2" /> Live Logs</TabsTrigger>
+                    <TabsTrigger value="config" className="data-[state=active]:bg-zinc-800"><Settings className="w-4 h-4 mr-2" /> Configuration</TabsTrigger>
+                    {isAdmin && <TabsTrigger value="keys" className="data-[state=active]:bg-zinc-800"><KeyRound className="w-4 h-4 mr-2" /> API Keys & Usage</TabsTrigger>}
+                    {isAdmin && <TabsTrigger value="storage" className="data-[state=active]:bg-zinc-800"><HardDrive className="w-4 h-4 mr-2" /> Storage & Backups</TabsTrigger>}
+                    <TabsTrigger value="logs" className="data-[state=active]:bg-zinc-800"><Terminal className="w-4 h-4 mr-2" /> Audit Log</TabsTrigger>
                 </TabsList>
 
                 <TabsContent value="config" className="space-y-6">
@@ -98,7 +82,7 @@ export function SettingsPage() {
                             <CardHeader>
                                 <CardTitle className="text-white">Quantization Levels</CardTitle>
                                 <CardDescription>
-                                    Values accepted by <code>quantization</code> on collection create (default: <code>HS_QUANTIZATION_LEVEL</code> = {status?.config?.quantization ?? "scalar"}).
+                                    Values accepted by <code>quantization</code> on collection create (default: <code>HS_QUANTIZATION_LEVEL</code> = {status?.config?.quantization ?? "medium"}).
                                 </CardDescription>
                             </CardHeader>
                             <CardContent>
@@ -132,73 +116,24 @@ export function SettingsPage() {
                             </CardContent>
                         </Card>
 
-                        <Card className="bg-zinc-950/50 border-white/5 shadow-2xl backdrop-blur-sm">
-                            <CardHeader>
-                                <CardTitle className="text-white">Jemalloc Settings</CardTitle>
-                                <CardDescription>Control RAM reclamation aggressiveness.</CardDescription>
-                            </CardHeader>
-                            <CardContent className="space-y-4">
-                                <div className="space-y-2">
-                                    <label className="text-sm font-medium text-zinc-300">MALLOC_CONF</label>
-                                    <input type="text" defaultValue="background_thread:true,dirty_decay_ms:5000" className="flex h-10 w-full rounded-md border border-white/10 bg-zinc-900 px-3 py-2 text-sm text-white font-mono" />
-                                </div>
-                            </CardContent>
-                            <CardFooter>
-                                <Button className="bg-white text-black hover:bg-zinc-200">Reload Allocator</Button>
-                            </CardFooter>
-                        </Card>
                     </div>
                 </TabsContent>
 
-                <TabsContent value="storage" className="space-y-6">
-                    <div className="grid gap-6 md:grid-cols-2">
-                        <Card className="bg-zinc-950/50 border-white/5 shadow-2xl backdrop-blur-sm">
-                            <CardHeader>
-                                <CardTitle className="flex items-center text-white"><HardDrive className="mr-2" /> Global Storage Ops</CardTitle>
-                                <CardDescription>Manage local NVMe WAL and HNSW segments.</CardDescription>
-                            </CardHeader>
-                            <CardContent className="space-y-4">
-                                <Button variant="outline" className="w-full justify-start border-white/10 text-zinc-300 hover:text-white" onClick={handleVacuum}>
-                                    <RefreshCw className="mr-2 h-4 w-4" /> Trigger Hot Vacuum (Defrag)
-                                </Button>
-                                <Button variant="outline" className="w-full justify-start border-white/10 text-zinc-300 hover:text-white" onClick={handleSnapshot}>
-                                    <Download className="mr-2 h-4 w-4" /> Trigger System Snapshot
-                                </Button>
-                                <Button variant="outline" className="w-full justify-start border-white/10 text-zinc-300 hover:text-white">
-                                    <Archive className="mr-2 h-4 w-4" /> Restore from Snapshot
-                                </Button>
-                            </CardContent>
-                        </Card>
-
-                        <Card className="bg-zinc-950/50 border-white/5 shadow-2xl backdrop-blur-sm">
-                            <CardHeader>
-                                <CardTitle className="flex items-center text-white"><Cloud className="mr-2" /> S3 Tiering (Cold Storage)</CardTitle>
-                                <CardDescription>Offload unused chunks to MinIO / AWS S3.</CardDescription>
-                            </CardHeader>
-                            <CardContent className="space-y-4">
-                                <div className="rounded-lg border border-white/5 bg-zinc-900/50 p-4 mb-4">
-                                    <div className="flex justify-between text-sm mb-2">
-                                        <span className="text-zinc-400">S3 Integration</span>
-                                        <span className="text-yellow-500 font-bold">Unconfigured</span>
-                                    </div>
-                                    <p className="text-xs text-zinc-500">Enable feature `s3-tiering` and set HS_STORAGE_BACKEND=s3</p>
-                                </div>
-                                <Button variant="default" disabled className="w-full bg-blue-600 text-white hover:bg-blue-700">
-                                    Force Evict to S3
-                                </Button>
-                            </CardContent>
-                        </Card>
-                    </div>
-                </TabsContent>
+                {isAdmin && (
+                    <>
+                        <TabsContent value="keys"><ApiKeysTab /></TabsContent>
+                        <TabsContent value="storage"><StorageTab /></TabsContent>
+                    </>
+                )}
 
                 <TabsContent value="integration" className="space-y-6">
                     <Card className="bg-zinc-950/50 border-white/5 shadow-2xl backdrop-blur-sm">
                         <CardHeader>
                             <CardTitle className="text-white">Interactive SDK Playground</CardTitle>
-                            <CardDescription>Generated snippets automatically use your current API key and active collections.</CardDescription>
+                            <CardDescription>Generated snippets use the API key you are signed in with.</CardDescription>
                         </CardHeader>
                         <CardContent>
-                            <ClientSnippets apiKey={apiKey} dimension={status?.config?.dimension || 1024} />
+                            <ClientSnippets apiKey={apiKey} grpc={grpcAddress(status)} dimension={status?.config?.dimension || 1024} />
                         </CardContent>
                     </Card>
                 </TabsContent>
@@ -206,12 +141,12 @@ export function SettingsPage() {
                 <TabsContent value="logs" className="space-y-6">
                     <Card className="bg-zinc-950/50 border-white/5 shadow-2xl backdrop-blur-sm">
                         <CardHeader>
-                            <CardTitle className="text-white">Streaming Event Log</CardTitle>
-                            <CardDescription>Live output from the HyperspaceDB core.</CardDescription>
+                            <CardTitle className="text-white">Audit Log</CardTitle>
+                            <CardDescription>Who changed what, newest first. Server logs go to stderr (RUST_LOG).</CardDescription>
                         </CardHeader>
                         <CardContent>
                             <ScrollArea className="h-[500px] w-full rounded-md border border-white/5 bg-zinc-950 font-mono text-xs text-green-400 shadow-inner p-4">
-                                <LogViewer />
+                                <LogViewer level={status?.audit_level} />
                             </ScrollArea>
                         </CardContent>
                     </Card>
@@ -221,49 +156,31 @@ export function SettingsPage() {
     )
 }
 
-function ClientSnippets({ apiKey, dimension }: any) {
-    const snippet_py = `import hyperspace
+function ClientSnippets({ apiKey, grpc, dimension }: any) {
+    const snippet_py = `# pip install hyperspacedb
+from hyperspace import HyperspaceClient
 
-client = hyperspace.HyperspaceClient("localhost:50051", api_key="${apiKey}")
+client = HyperspaceClient("${grpc}", api_key="${apiKey}")
 
-# 1. Delta Sync Handshake (Edge to Cloud)
-resp = client.sync_handshake(
-    collection="default", 
-    client_buckets=[0]*256
-)
-print(f"Differing Buckets: {len(resp['diff_buckets'])}")
-
-# 2. Insert vector (Cognitive Math support)
 client.insert(
-    id=1, 
-    vector=[0.5] * ${dimension}, 
-    collection="default", 
-    metadata={"type": "agent_memory"}
+    id=1,
+    vector=[0.01] * ${dimension},
+    metadata={"type": "agent_memory"},
+    collection="default",
 )
 
-# 3. Hybrid Search
-res = client.search(
-    vector=[0.5] * ${dimension}, 
-    top_k=5, 
-    collection="default"
-)
-print([hit.id for hit in res])`
+for hit in client.search(vector=[0.01] * ${dimension}, top_k=5, collection="default"):
+    print(hit["id"], hit["distance"])`
 
-    const snippet_ts_sdk = `import { DatabaseClient } from "hyperspace-sdk-ts";
+    const snippet_ts_sdk = `// npm install hyperspace-sdk-ts
+import { HyperspaceClient } from "hyperspace-sdk-ts";
 
-const client = new DatabaseClient("localhost:50051", "${apiKey}");
+const client = new HyperspaceClient("${grpc}", "${apiKey}");
 
-// Subscribe to CDC Events continuously
-const stream = client.subscribeToEvents({ types: ['insert'] }, (event) => {
-    console.log("Vector inserted with ID:", event.id);
-});
+const vector = new Array(${dimension}).fill(0.01);
+await client.insert(1, vector, { type: "agent_memory" }, "default");
 
-// Perform Search
-const results = await client.search(
-    new Array(${dimension}).fill(0.1),
-    10, // topK
-    "default"
-);
+const results = await client.search(vector, 5, "default");
 console.log(results);`
 
     const snippet_rust = `use hyperspace_sdk::Client;
@@ -271,7 +188,7 @@ console.log(results);`
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut client = Client::connect(
-        "http://localhost:50051".to_string(),
+        "http://${grpc}".to_string(),
         Some("${apiKey}".to_string()),
         None
     ).await?;
@@ -279,7 +196,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Upsert a vector node
     client.insert(
         42,
-        vec![0.1; ${dimension}],
+        vec![0.01; ${dimension}],
         std::collections::HashMap::new(),
         Some("default".to_string())
     ).await?;
@@ -326,7 +243,7 @@ function CodeBlock({ code, onCopy }: any) {
     )
 }
 
-function LogViewer() {
+function LogViewer({ level }: { level?: string }) {
     const { data: logs, error } = useQuery({
         queryKey: ['logs'],
         queryFn: fetchLogs,
@@ -339,7 +256,7 @@ function LogViewer() {
         if (status === 403) {
             return (
                 <div className="text-rose-400 font-semibold p-2">
-                    Access Denied: Only default_admin can view global system logs.
+                    Access Denied: your API key may not read the audit log.
                 </div>
             )
         }
@@ -353,12 +270,14 @@ function LogViewer() {
     if (!logs) return <div className="text-zinc-500 animate-pulse">Establishing secure connection...</div>
 
     if (logs.length === 0) {
-        return <div className="text-zinc-600 p-2 italic">No logs recorded yet.</div>
+        return <div className="text-zinc-600 p-2 italic">{level === "off"
+            ? "The audit log is off. Start the server with HS_AUDIT_LOG_LEVEL=low (collections, keys, access) or medium (also writes)."
+            : "Nothing recorded since the server started."}</div>
     }
 
     return (
         <div className="space-y-1 opacity-90">
-            {Array.isArray(logs) && logs.map((l: string, i: number) => {
+            {Array.isArray(logs) && [...logs].reverse().map((l: string, i: number) => {
                 try {
                     const parsed = JSON.parse(l);
                     const isSuccess = parsed.status === "success";

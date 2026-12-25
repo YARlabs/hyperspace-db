@@ -1,10 +1,10 @@
 [package]
 name = "hyperspace-proto"
-version = "4.2.5"
+version = "4.3.0"
 edition = "2021"
 description = "Protobuf definitions and generated gRPC code for HyperspaceDB"
 license = "MIT"
-repository = "https://github.com/yarlabs/hyperspacedb"
+repository = "https://github.com/YARlabs/hyperspace-db"
 
 [dependencies]
 tonic = "0.12"

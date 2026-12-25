@@ -218,7 +218,7 @@ impl HsPlugin for HsShieldPlugin {
     fn manifest(&self) -> PluginManifest {
         PluginManifest {
             name: "shield".to_string(),
-            version: "4.2.0".to_string(),
+            version: crate::PDK_VERSION.to_string(),
             author: "HyperspaceDB Core Team".to_string(),
             description: "Zero-Knowledge Orthogonal Projection (O(D log D) keyed FWHT) defending vectors against Vec2Text inversion attacks with zero accuracy loss.".to_string(),
             runtime: "native-rust".to_string(),

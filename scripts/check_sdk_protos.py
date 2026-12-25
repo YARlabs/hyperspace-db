@@ -38,7 +38,7 @@ def parse_fields(text: str) -> dict[str, list[str]]:
             continue
         if stack and stack[-1][0] in ("message", "oneof"):
             fm = FIELD_RE.match(raw)
-            if fm and not line.startswith(("reserved", "option", "rpc")):
+            if fm and not line.startswith(("reserved ", "option ", "rpc ")):
                 owner = next(n for k, n in reversed(stack) if k == "message")
                 fields[owner].append(fm.group(1))
         for _ in range(line.count("}")):

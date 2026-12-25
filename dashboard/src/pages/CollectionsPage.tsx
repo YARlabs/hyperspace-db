@@ -1,9 +1,10 @@
+import { ask, notify } from "@/lib/dialogs"
 import { useState } from "react"
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query"
-import { api, fetchStatus } from "@/lib/api"
+import { api, errorText, fetchStatus } from "@/lib/api"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Button } from "@/components/ui/button"
-import { Plus, Trash2, MoreHorizontal, Database, Search, HardDrive, Cpu, Settings2, BarChart3, Moon, Zap, Layers, FlameKindling, TrendingUp, Clock, Leaf, Network, Lock } from "lucide-react"
+import { Plus, Trash2, MoreHorizontal, Database, Search, HardDrive, Cpu, Settings2, BarChart3, Moon, Zap, Layers, FlameKindling, TrendingUp, Clock, Leaf, Network, Lock, Download } from "lucide-react"
 import { getCollectionStats, updateCollectionConfig, freezeCollection, unfreezeCollection, getCacheStats, clearCache, updateCacheConfig, fetchCollections, deleteCollection, grantCollectionAccess, revokeCollectionAccess, listCollectionGrants } from "@/lib/api"
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger, DialogFooter, DialogDescription } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
@@ -14,8 +15,7 @@ import { Badge } from "@/components/ui/badge"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { useNavigate } from "react-router-dom"
-import { useEffect } from "react"
-import { getStatusColor, cn } from "@/lib/utils"
+import { getStatusColor, cn, formatBytes } from "@/lib/utils"
 import { FALLBACK_QUANTIZATION_MODES, bytesPerVector, quantizationModeLabel, needsCalibration, type QuantizationMode } from "@/lib/quantization"
 
 export function CollectionsPage() {
@@ -27,10 +27,13 @@ export function CollectionsPage() {
         refetchOnWindowFocus: false
     })
 
+    const { data: status } = useQuery({ queryKey: ['status'], queryFn: fetchStatus })
+
     const isStringList = collections && collections.length > 0 && typeof collections[0] === 'string'
 
     const deleteMutation = useMutation({
         mutationFn: (name: string) => deleteCollection(name),
+        onError: (e) => notify("Not deleted: " + errorText(e)),
         onSuccess: () => queryClient.invalidateQueries({ queryKey: ['collections'] })
     })
 
@@ -41,7 +44,7 @@ export function CollectionsPage() {
                     <h1 className="text-3xl font-bold tracking-tight">Collections</h1>
                     <p className="text-muted-foreground">Manage your vector indices</p>
                 </div>
-                <CreateCollectionDialog />
+                {status && status.user?.role !== "ReadOnly" && <CreateCollectionDialog />}
             </div>
 
             <div className="rounded-md border bg-card">
@@ -53,8 +56,8 @@ export function CollectionsPage() {
                             <TableHead>Dimension</TableHead>
                             <TableHead>Metric</TableHead>
                             <TableHead>Vectors</TableHead>
-                            <TableHead>KAG Edges</TableHead>
-                            <TableHead>Queue</TableHead>
+                            <TableHead className="hidden xl:table-cell">KAG Edges</TableHead>
+                            <TableHead className="hidden xl:table-cell">Queue</TableHead>
                             <TableHead className="text-right">Actions</TableHead>
                         </TableRow>
                     </TableHeader>
@@ -67,7 +70,10 @@ export function CollectionsPage() {
                             collections.map((col: any) => {
                                 const name = isStringList ? col : col.name
                                 return (
-                                    <CollectionRow key={name} collection={col} isString={isStringList} onDelete={() => deleteMutation.mutate(name)} />
+                                    <CollectionRow key={name} collection={col} isString={isStringList} onDelete={async () => {
+                                        const ok = await ask("Delete collection", `This permanently deletes '${name}' with all of its vectors. Type the name to confirm.`, name)
+                                        if (ok) deleteMutation.mutate(name)
+                                    }} />
                                 )
                             })
                         )}
@@ -95,7 +101,7 @@ function CollectionSharingDialog({ collectionName }: { collectionName: string })
             refetch()
         },
         onError: (err: any) => {
-            alert("Failed to grant access: " + (err.response?.data || err.message))
+            notify("Failed to grant access: " + errorText(err))
         }
     })
 
@@ -103,7 +109,7 @@ function CollectionSharingDialog({ collectionName }: { collectionName: string })
         mutationFn: (grantee: string) => revokeCollectionAccess(collectionName, grantee),
         onSuccess: () => refetch(),
         onError: (err: any) => {
-            alert("Failed to revoke access: " + (err.response?.data || err.message))
+            notify("Failed to revoke access: " + errorText(err))
         }
     })
 
@@ -118,16 +124,16 @@ function CollectionSharingDialog({ collectionName }: { collectionName: string })
                 <DialogHeader>
                     <DialogTitle>Share Collection: {collectionName}</DialogTitle>
                     <DialogDescription>
-                        Grant other tenants read-only or read-write access to this collection.
+                        Grant other users read-only or read-write access to this collection.
                     </DialogDescription>
                 </DialogHeader>
                 <div className="space-y-4 py-4">
                     <div className="grid grid-cols-3 gap-2 items-end">
                         <div className="col-span-1.5 space-y-1">
-                            <Label htmlFor="tenantId">Grantee Tenant ID</Label>
+                            <Label htmlFor="tenantId">User ID</Label>
                             <Input
                                 id="tenantId"
-                                placeholder="tenant_a"
+                                placeholder="team-a"
                                 value={granteeId}
                                 onChange={(e) => setGranteeId(e.target.value)}
                             />
@@ -196,7 +202,7 @@ function CollectionRow({ collection, isString, onDelete }: any) {
     const name = isString ? collection : collection.name
     const privilege = isString ? "Admin" : (collection.privilege || "Admin")
     const status = isString ? "active" : (collection.status || "active")
-    const count = isString ? "-" : (status === "idle" ? "0 (Idle)" : collection.count)
+    const count = isString ? "-" : collection.count
     const schema = collection.schema
     const dim = schema ? schema.components?.map((c: any) => c.full_dimension).reduce((a: number, b: number) => a + b, 0) : collection.dimension
     const metric = schema ? schema.components?.map((c: any) => c.metric).join('+') : collection.metric
@@ -315,7 +321,7 @@ function CollectionRow({ collection, isString, onDelete }: any) {
             </TableCell>
             <TableCell className="capitalize">{metric}</TableCell>
             <TableCell className="font-mono">{count}</TableCell>
-            <TableCell className="font-mono">
+            <TableCell className="hidden xl:table-cell font-mono">
                 <div className="flex items-center gap-1.5">
                     <Network className="h-3.5 w-3.5 text-indigo-400" />
                     <span className="text-zinc-200">
@@ -325,7 +331,7 @@ function CollectionRow({ collection, isString, onDelete }: any) {
                     </span>
                 </div>
             </TableCell>
-            <TableCell className="font-mono">{collection.indexing_queue || 0}</TableCell>
+            <TableCell className="hidden xl:table-cell font-mono">{collection.indexing_queue || 0}</TableCell>
             <TableCell className="text-right">
                 <DropdownMenu>
                     <DropdownMenuTrigger asChild><Button variant="ghost" className="h-8 w-8 p-0"><MoreHorizontal className="h-4 w-4" /></Button></DropdownMenuTrigger>
@@ -338,8 +344,8 @@ function CollectionRow({ collection, isString, onDelete }: any) {
                             <Network className="mr-2 h-4 w-4 text-indigo-400" /> Graph & Induction
                         </DropdownMenuItem>
                         <CollectionStatsDialog collectionName={name} />
-                        <DropdownMenuItem disabled>
-                            Export Snapshot
+                        <DropdownMenuItem onClick={() => navigate(`/import-export?collection=${encodeURIComponent(name)}`)}>
+                            <Download className="mr-2 h-4 w-4" /> Export
                         </DropdownMenuItem>
                         
                         {privilege === "Admin" && (
@@ -356,11 +362,11 @@ function CollectionRow({ collection, isString, onDelete }: any) {
                                         <Zap className="mr-2 h-4 w-4 text-emerald-500" /> Wake Up (Activate)
                                     </DropdownMenuItem>
                                 )}
-                                <DropdownMenuItem onClick={() => {
-                                    if (window.confirm(`Are you sure you want to rebuild index for '${name}'? This is a heavy operation.`)) {
+                                <DropdownMenuItem onClick={async () => {
+                                    if (await ask("Rebuild index", `Rebuilds the index of '${name}'. This takes a lot of CPU for a while; searches keep working.`)) {
                                         api.post(`/collections/${name}/rebuild`)
-                                            .then(() => alert("Index rebuilt: the new graph is live."))
-                                            .catch(e => alert("Failed: " + e.message))
+                                            .then(() => notify("Index rebuilt: the new graph is live."))
+                                            .catch(e => notify("Failed: " + errorText(e)))
                                     }
                                 }}>
                                     <Database className="mr-2 h-4 w-4" /> Rebuild Index
@@ -368,11 +374,11 @@ function CollectionRow({ collection, isString, onDelete }: any) {
                             </>
                         )}
                         {privilege !== "ReadOnly" && (
-                            <DropdownMenuItem onClick={() => {
-                                if (window.confirm(`Flush hot cache for '${name}'? Next requests will go to disk until cache warms up.`)) {
+                            <DropdownMenuItem onClick={async () => {
+                                if (await ask("Flush cache", `Flush hot cache for '${name}'? Next requests will go to disk until cache warms up.`)) {
                                     clearCache(name)
-                                        .then(() => alert("Cache flushed!"))
-                                        .catch(e => alert("Failed: " + e.message))
+                                        .then(() => notify("Cache flushed!"))
+                                        .catch(e => notify("Failed: " + errorText(e)))
                                 }
                             }}>
                                 <FlameKindling className="mr-2 h-4 w-4 text-orange-400" /> Flush Cache
@@ -396,8 +402,8 @@ function CollectionRow({ collection, isString, onDelete }: any) {
 function CreateCollectionDialog() {
     const [name, setName] = useState("")
     const [open, setOpen] = useState(false)
-    const [dimension, setDimension] = useState<string>("1024")
-    const [metric, setMetric] = useState<string>("l2")
+    const [chosenDimension, setDimension] = useState<string | null>(null)
+    const [chosenMetric, setMetric] = useState<string | null>(null)
     const [quantization, setQuantization] = useState<string>("default")
     const [enableMRL, setEnableMRL] = useState<boolean>(false)
     const [mrlCutoff, setMrlCutoff] = useState<string>("128")
@@ -412,13 +418,9 @@ function CreateCollectionDialog() {
         queryFn: fetchStatus
     })
 
-    // Sync from global config once loaded
-    useEffect(() => {
-        if (status?.config) {
-            setDimension(status.config.dimension.toString())
-            setMetric(status.config.metric)
-        }
-    }, [status])
+    // The defaults of the server until something else is chosen
+    const dimension = chosenDimension ?? status?.config?.dimension?.toString() ?? "1024"
+    const metric = chosenMetric ?? status?.config?.metric ?? "l2"
 
     const mutation = useMutation({
         mutationFn: (data: any) => api.post("/collections", data),
@@ -426,7 +428,8 @@ function CreateCollectionDialog() {
             setOpen(false)
             setName("")
             queryClient.invalidateQueries({ queryKey: ['collections'] })
-        }
+        },
+        onError: (e) => notify("Not created: " + errorText(e))
     })
 
     const handleCreate = () => {
@@ -551,7 +554,7 @@ function CreateCollectionDialog() {
                                 <SelectItem value="cosine">Cosine Similarity</SelectItem>
                                 <SelectItem value="poincare">Poincaré Ball (Hyperbolic)</SelectItem>
                                 <SelectItem value="lorentz">Lorentz / Hyperboloid (Hyperbolic)</SelectItem>
-                                <SelectItem value="hybrid">v5 Hybrid (Lorentz + L2)</SelectItem>
+                                <SelectItem value="hybrid">Hybrid (Lorentz + L2)</SelectItem>
                             </SelectContent>
                         </Select>
                     </div>
@@ -851,17 +854,9 @@ function CollectionStatsDialog({ collectionName }: { collectionName: string }) {
         mutationFn: (config: any) => updateCollectionConfig(collectionName, config),
         onSuccess: () => {
             queryClient.invalidateQueries({ queryKey: ['stats', collectionName] })
-            alert("Configuration updated!")
+            notify("Configuration updated!")
         }
     })
-
-    const formatBytes = (bytes: number) => {
-        if (!bytes) return "0 B"
-        const k = 1024
-        const sizes = ['B', 'KB', 'MB', 'GB', 'TB']
-        const i = Math.floor(Math.log(bytes) / Math.log(k))
-        return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i]
-    }
 
     return (
         <Dialog open={open} onOpenChange={setOpen}>
@@ -1343,8 +1338,8 @@ function CacheControlPanel({ collectionName, formatBytes }: { collectionName: st
                         size="sm"
                         variant="destructive"
                         className="h-8 text-xs px-3"
-                        onClick={() => {
-                            if (window.confirm(`Flush hot cache for '${collectionName}'? Next requests will hit disk until warmed.`)) {
+                        onClick={async () => {
+                            if (await ask("Flush cache", `Flush hot cache for '${collectionName}'? Next requests will hit disk until warmed.`)) {
                                 clearMutation.mutate()
                             }
                         }}

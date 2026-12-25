@@ -18,7 +18,35 @@ pub struct ADSamplingPruner {
     matrix: Vec<f32>,
 }
 
+/// Max distinct `(d, epsilon0, seed)` pruners kept by [`ADSamplingPruner::shared`]
+/// (a 801-d rotation matrix is ~2.5 MB).
+const SHARED_PRUNER_CACHE_CAP: usize = 8;
+
 impl ADSamplingPruner {
+    /// Process-wide cached pruner. Building one is an O(d³) Householder QR and the result is
+    /// immutable and deterministic for `(d, epsilon0, seed)`, so repeated clusterings at the
+    /// same dimensionality reuse it instead of recomputing the rotation matrix.
+    pub fn shared(num_dimensions: usize, epsilon0: f32, seed: u64) -> std::sync::Arc<Self> {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex, OnceLock};
+        type Key = (usize, u32, u64);
+        static CACHE: OnceLock<Mutex<HashMap<Key, Arc<ADSamplingPruner>>>> = OnceLock::new();
+        let key = (num_dimensions, epsilon0.to_bits(), seed);
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(p) = cache.lock().ok().and_then(|c| c.get(&key).cloned()) {
+            return p;
+        }
+        // Built outside the lock: a concurrent duplicate build is harmless (same result).
+        let built = Arc::new(Self::new(num_dimensions, epsilon0, seed));
+        if let Ok(mut c) = cache.lock() {
+            if c.len() >= SHARED_PRUNER_CACHE_CAP && !c.contains_key(&key) {
+                c.clear();
+            }
+            return Arc::clone(c.entry(key).or_insert(built));
+        }
+        built
+    }
+
     pub fn new(num_dimensions: usize, epsilon0: f32, seed: u64) -> Self {
         let matrix = random_orthonormal_matrix(num_dimensions, seed);
         let mut me = Self {

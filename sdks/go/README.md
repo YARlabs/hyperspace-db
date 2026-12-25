@@ -2,14 +2,16 @@
 
 Official Go client for the **HyperspaceDB** gRPC API. 
 
-This SDK features pre-generated protocol buffers (`proto/`) to interact directly with the high-performance HyperspaceDB server (`v4.1.0`). It is tailored for high-concurrency event-streaming systems, CDC syncs, and microservices managing hyperspatial graph databases.
+This SDK features pre-generated protocol buffers (`proto/`) to interact directly with the high-performance HyperspaceDB server. It is tailored for high-concurrency event-streaming systems, CDC syncs, and microservices managing hyperspatial graph databases.
 
 ## Integration
 
-To install and use our package, retrieve it via Go Modules:
+The module is part of this repository. Clone it next to your project and point Go to the copy:
 
 ```bash
-go get github.com/yarlabs/hyperspace-sdk-go
+git clone https://github.com/YARlabs/hyperspace-db ../hyperspace-db
+go mod edit -replace github.com/YARlabs/hyperspace-db/sdks/go/v4=../hyperspace-db/sdks/go
+go get github.com/YARlabs/hyperspace-db/sdks/go/v4
 ```
 
 ## Features
@@ -19,7 +21,7 @@ go get github.com/yarlabs/hyperspace-sdk-go
 - **Recursive Filtering**: Complex logical expressions (`AND`, `OR`, `NOT`) in filters.
 - **Memory Reconsolidation (Sleep Mode)**: Optimize datasets using `TriggerReconsolidation` directly inside your database from microservices.
 - **System Health**: Active server monitoring via `HealthCheck`.
-- **Tribunal Anti-Hallucination Verification**: Post-generation mathematical verification (`VerifyGeneration`) ensuring LLM answers respect source context geometric boundaries.
+- **Answer Check (Tribunal)**: `VerifyGeneration` compares an answer with the points it should be based on. The server needs an embedding model.
 - **CDC Streaming**: React to structural topology changes in real time through `SubscribeToEvents`/Event Streams.
 - **Graph Traversal APIs**: Access direct paths via `GetNeighbors` and perform node clustering.
 - **Implicit Graph Engine**: Extract light-cone hierarchies with `GetSubsumptionTree` and navigate using advanced `Traverse` modes (Greedy, Diffusive, Momentum).
@@ -34,7 +36,7 @@ import (
 	"context"
 	"log"
 
-	"github.com/yarlabs/hyperspace-sdk-go"
+	"github.com/YARlabs/hyperspace-db/sdks/go/v4"
 )
 
 func main() {
@@ -188,7 +190,7 @@ res, err := client.Search(ctx, req)
 The Go SDK includes built-in offline mathematical utilities for spatial-AI metrics and Agentic AI workflow management in Hyperbolic space:
 
 ```go
-import "github.com/yarlabs/hyperspace-sdk-go"
+import "github.com/YARlabs/hyperspace-db/sdks/go/v4"
 
 // 1. Poincaré Ball & Hyperbolic Math
 z, err := hyperspace.MobiusAdd(x, y, 1.0)
@@ -282,8 +284,8 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/yarlabs/hyperspace-sdk-go"
-	pb "github.com/yarlabs/hyperspace-sdk-go/proto"
+	"github.com/YARlabs/hyperspace-db/sdks/go/v4"
+	pb "github.com/YARlabs/hyperspace-db/sdks/go/v4/proto"
 )
 
 func main() {

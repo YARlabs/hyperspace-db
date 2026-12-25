@@ -15,7 +15,6 @@ const CHUNK_MASK: usize = 0xFFFF;
 struct Segment {
     read_mmap: Mmap,
     write_mmap: Mutex<MmapMut>,
-    #[allow(dead_code)]
     file: File,
 }
 
@@ -31,12 +30,14 @@ pub struct VectorStore {
 }
 
 /// mmap advice toggles (read once): `HS_MMAP_WILLNEED`, `HS_MMAP_HUGEPAGES`.
+#[cfg(unix)]
 #[derive(Clone, Copy)]
 struct MmapHints {
     willneed: bool,
     hugepages: bool,
 }
 
+#[cfg(unix)]
 fn mmap_hints() -> MmapHints {
     static HINTS: std::sync::OnceLock<MmapHints> = std::sync::OnceLock::new();
     *HINTS.get_or_init(|| {
@@ -155,7 +156,7 @@ impl VectorStore {
         let addr = read_mmap.as_ptr();
         let offset = addr.align_offset(64);
         if offset != 0 {
-            eprintln!(
+            tracing::warn!(
                 "⚠️ CRITICAL: Mmap misaligned for {}: offset={}, addr={:?}. This will cause panics in quantized kernels!",
                 path.display(),
                 offset,
@@ -282,6 +283,27 @@ impl VectorStore {
 
     pub fn count(&self) -> usize {
         self.count.load(Ordering::Relaxed)
+    }
+
+    /// Writes every dirty page of the mapped files to stable storage.
+    pub fn sync(&self) -> std::io::Result<()> {
+        for segment in self.segments.load().iter() {
+            // Through the read mapping of the same shared pages, so writers do not wait for
+            // the disk on `write_mmap`.
+            #[cfg(unix)]
+            {
+                let ptr = segment.read_mmap.as_ptr().cast_mut().cast();
+                // SAFETY: the mapping is alive for as long as `segment`, and msync only
+                // writes its dirty pages back.
+                if unsafe { libc::msync(ptr, segment.read_mmap.len(), libc::MS_SYNC) } != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            #[cfg(not(unix))]
+            segment.write_mmap.lock().flush()?;
+            segment.file.sync_all()?;
+        }
+        Ok(())
     }
 
     pub fn set_count(&self, c: usize) {

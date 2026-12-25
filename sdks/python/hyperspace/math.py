@@ -19,6 +19,12 @@ def _project_to_ball(x: Sequence[float], c: float) -> List[float]:
     return [s * v for v in x]
 
 
+def fitting_curvature(vectors: Sequence[Sequence[float]]) -> float:
+    """1 for vectors inside the unit ball, otherwise a curvature so small that space is flat for them."""
+    largest = max((_norm_sq(v) for v in vectors), default=0.0)
+    return 1.0 if largest < 1.0 - 1e-6 else 1e-6 / largest
+
+
 def mobius_add(x: Sequence[float], y: Sequence[float], c: float = 1.0) -> List[float]:
     if len(x) != len(y):
         raise ValueError("Dimension mismatch")
@@ -117,7 +123,8 @@ def frechet_mean(points: Sequence[Sequence[float]], c: float = 1.0, max_iter: in
                 grad[i] += lg[i]
         inv = 1.0 / float(len(points))
         grad = [g * inv for g in grad]
-        g_norm = math.sqrt(max(_norm_sq(grad), 0.0))
+        if math.sqrt(max(_norm_sq(grad), 0.0)) <= tol:
+            break
         mu = exp_map(mu, grad, c=c)
         mu = _project_to_ball(mu, c)
     return mu

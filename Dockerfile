@@ -1,8 +1,8 @@
 # === Stage 1: UI Builder ===
-FROM node:slim AS ui-builder
+FROM --platform=$BUILDPLATFORM node:22-slim AS ui-builder
 WORKDIR /app/dashboard
 COPY dashboard/package*.json ./
-RUN npm install
+RUN npm ci
 COPY dashboard/ .
 RUN npm run build
 
@@ -23,7 +23,7 @@ RUN apt-get update && apt-get install -y \
     && rm -rf /var/lib/apt/lists/*
 
 # Install Rust nightly
-RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain nightly
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain nightly-2026-07-23
 ENV PATH="/root/.cargo/bin:${PATH}"
 
 WORKDIR /app
@@ -48,7 +48,7 @@ RUN --mount=type=cache,target=/root/.cargo/registry \
     else \
         export RUSTFLAGS="-C linker=clang++ -C link-arg=-fuse-ld=lld -C link-arg=-lstdc++"; \
     fi && \
-    cargo build --release \
+    cargo build --release --locked \
     -p hyperspace-server \
     -p hyperspace-cli \
     --no-default-features --features "nightly-simd s3-tiering"
@@ -59,7 +59,7 @@ RUN strip target/release/hyperspace-server \
 
 # === Stage 3: Runtime ===
 FROM ubuntu:24.04
-ARG VERSION=4.2.5
+ARG VERSION=4.3.0
 
 # Install runtime dependencies
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -101,5 +101,8 @@ LABEL org.opencontainers.image.version="${VERSION}"
 EXPOSE 50051
 EXPOSE 50050
 
-# Default command
+# An upgrade of old data or a long log replay may take a while before the first answer
+HEALTHCHECK --interval=15s --timeout=5s --start-period=30m \
+    CMD curl -fsS "http://127.0.0.1:${HS_HTTP_PORT:-50050}/health" || curl -fsSk "https://127.0.0.1:${HS_HTTP_PORT:-50050}/health"
+
 CMD ["hyperspace-server"]

@@ -2,6 +2,7 @@ import grpc
 from dataclasses import dataclass
 from typing import List, Dict, Optional, Tuple, Union, Iterator
 import sys
+import logging
 import os
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
@@ -60,8 +61,11 @@ def create_collection_metadata(quantization: Optional[str] = None, expected_vect
     return meta
 
 
+logger = logging.getLogger("hyperspace")
+
+
 class HyperspaceClient:
-    def __init__(self, host: str = "localhost:50051", api_key: Optional[str] = None, embedder: Optional[BaseEmbedder] = None, user_id: Optional[str] = None, pool_size: int = 8, collection_keys: Optional[Dict[str, str]] = None, compact_vectors: bool = False, http_url: Optional[str] = None):
+    def __init__(self, host: str = "localhost:50051", api_key: Optional[str] = None, embedder: Optional[BaseEmbedder] = None, user_id: Optional[str] = None, pool_size: int = 8, collection_keys: Optional[Dict[str, str]] = None, compact_vectors: bool = False, http_url: Optional[str] = None, raise_errors: bool = True):
         """
         Args:
             http_url: Base URL of the HTTP API (e.g. ``http://localhost:50050``). Defaults to
@@ -69,7 +73,11 @@ class HyperspaceClient:
             compact_vectors: Send vectors as ``repeated float`` (``vector_f32``) instead of
                 ``repeated double``: half the wire size and decode cost. Requires a
                 HyperspaceDB server >= 4.2.5 (older servers ignore ``vector_f32``).
+            raise_errors: Raise ``grpc.RpcError`` when a call fails (since 4.3.0). ``False``
+                restores the old behavior: the error is logged and an empty result or
+                ``False`` is returned, which looks the same as "nothing found".
         """
+        self.raise_errors = raise_errors
         self.compact_vectors = compact_vectors
         self.http_url = (http_url or os.environ.get("HYPERSPACE_HTTP_URL") or self._derive_http_url(host)).rstrip("/")
         # Optimized gRPC Channel with KeepAlive and Max Message Size
@@ -112,6 +120,12 @@ class HyperspaceClient:
         self._collection_noise_sigmas = {}
         self._collection_schemas = {}
         self.ext = _ExtensionNamespace(self)
+
+    def _rpc_failed(self, error: grpc.RpcError) -> None:
+        """Raises ``error``, or logs it when the client was created with raise_errors=False."""
+        if self.raise_errors:
+            raise error
+        logger.error("RPC failed: %s", error)
 
     def register_collection_key(self, collection_name: str, key: str, metric: str = "l2", noise_sigma: float = 0.02, schema: Optional[Dict] = None):
         self.collection_keys[collection_name] = key
@@ -253,13 +267,33 @@ class HyperspaceClient:
             
         return projected_parts
 
+    _FILTER_TYPES = ("match", "prefix", "range", "in_cone", "in_ball", "in_box", "and", "or", "not")
+
+    @classmethod
+    def _nested_filter(cls, f: Dict) -> Dict:
+        """Accepts ``{"type": "match", "key": ..., "value": ...}`` (the form of the HTTP API) and
+        ``{"match": {"key": ..., "value": ...}}``; returns the second form."""
+        kind = f.get("type")
+        if kind is None:
+            if len(f) == 1 and next(iter(f)) in cls._FILTER_TYPES:
+                return dict(f)
+        elif kind in cls._FILTER_TYPES:
+            if kind in ("and", "or"):
+                return {kind: f["conditions"] if "conditions" in f else f[kind]}
+            if kind == "not":
+                return {kind: f["condition"] if "condition" in f else f[kind]}
+            if isinstance(f.get(kind), dict):
+                return {kind: f[kind]}
+            return {kind: {k: v for k, v in f.items() if k != "type"}}
+        raise ValueError(f"Unknown filter {f!r}: expected one of {', '.join(cls._FILTER_TYPES)}")
+
     def _encrypt_filters(self, filters: List[Dict], context) -> List[Dict]:
         if not filters:
             return filters
         
         new_filters = []
         for f in filters:
-            nf = dict(f)
+            nf = self._nested_filter(f)
             f_type = nf.get("type")
             
             if f_type == "match" or "match" in nf:
@@ -348,6 +382,23 @@ class HyperspaceClient:
         return {"ef_search": ef}
 
     @staticmethod
+    def _graph_kwargs(graph_depth: Optional[int], graph_limit: Optional[int]) -> Dict[str, int]:
+        """``graph_depth``: also return the points that your edges connect to the hits within
+        this many steps (at most 5), after the ``top_k`` hits. ``graph_limit``: at most this
+        many of them (default 50)."""
+        out = {}
+        if graph_depth is not None:
+            out["graph_depth"] = int(graph_depth)
+        if graph_limit is not None:
+            out["graph_limit"] = int(graph_limit)
+        return out
+
+    @staticmethod
+    def _typed_values(values) -> Dict[str, object]:
+        """Typed metadata as plain str, int, float and bool."""
+        return {k: getattr(v, v.WhichOneof("kind")) for k, v in values.items() if v.WhichOneof("kind")}
+
+    @staticmethod
     def _to_proto_metadata_value(value):
         mv = hyperspace_pb2.MetadataValue()
         if isinstance(value, bool):
@@ -362,7 +413,7 @@ class HyperspaceClient:
 
     def _to_proto_filter(self, f: Dict) -> hyperspace_pb2.Filter:
         pf = hyperspace_pb2.Filter()
-        # Support both 'type' field and direct key check
+        f = self._nested_filter(f)
         f_type = f.get("type")
         
         if f_type == "match" or "match" in f:
@@ -531,7 +582,9 @@ class HyperspaceClient:
             self.stub.CreateCollection(req, metadata=meta)
             return True
         except grpc.RpcError as e:
-            print(f"RPC Error in create_collection: {e}")
+            if "already exists" in (e.details() or ""):
+                return False
+            self._rpc_failed(e)
             return False
 
     def delete_collection(self, name: str) -> bool:
@@ -539,7 +592,8 @@ class HyperspaceClient:
         try:
             resp = self.stub.DeleteCollection(req, metadata=self.metadata)
             return True
-        except grpc.RpcError:
+        except grpc.RpcError as e:
+            self._rpc_failed(e)
             return False
 
     def freeze_collection(self, name: str) -> str:
@@ -548,7 +602,7 @@ class HyperspaceClient:
             resp = self.stub.FreezeCollection(req, metadata=self.metadata)
             return resp.status
         except grpc.RpcError as e:
-            print(f"RPC Error in freeze_collection: {e}")
+            self._rpc_failed(e)
             return f"Error: {e}"
 
     def unfreeze_collection(self, name: str) -> str:
@@ -557,7 +611,7 @@ class HyperspaceClient:
             resp = self.stub.UnfreezeCollection(req, metadata=self.metadata)
             return resp.status
         except grpc.RpcError as e:
-            print(f"RPC Error in unfreeze_collection: {e}")
+            self._rpc_failed(e)
             return f"Error: {e}"
 
     def list_collections(self) -> List[Dict]:
@@ -594,7 +648,7 @@ class HyperspaceClient:
                 })
             return res
         except grpc.RpcError as e:
-            print(f"RPC Error in list_collections: {e}")
+            self._rpc_failed(e)
             return []
 
     def _schema_to_dict(self, schema: hyperspace_pb2.CollectionSchema) -> Dict:
@@ -648,7 +702,7 @@ class HyperspaceClient:
                 "encrypted": encrypted_val
             }
         except grpc.RpcError as e:
-            print(f"RPC Error in get_collection_stats: {e}")
+            self._rpc_failed(e)
             return {}
 
     def configure(self, collection: str = "", ef_search: Optional[int] = None, ef_construction: Optional[int] = None, m: Optional[int] = None) -> bool:
@@ -663,7 +717,7 @@ class HyperspaceClient:
             resp = self.stub.Configure(req, metadata=self.metadata)
             return True
         except grpc.RpcError as e:
-            print(f"RPC Error: {e}")
+            self._rpc_failed(e)
             return False
 
     def insert(self, id: int, vector: List[float] = None, document: str = None, payload: bytes = None, metadata: Dict[str, str] = None, typed_metadata: Dict[str, object] = None, collection: str = "", durability: int = Durability.DEFAULT) -> bool:
@@ -748,7 +802,7 @@ class HyperspaceClient:
             resp = self.stub.Insert(req, metadata=self.metadata)
             return resp.success
         except grpc.RpcError as e:
-            print(f"RPC Error: {e}")
+            self._rpc_failed(e)
             return False
 
     def insert_text(self, id: int, text: str, metadata: Dict[str, str] = None, collection: str = "", durability: int = Durability.DEFAULT) -> bool:
@@ -775,7 +829,7 @@ class HyperspaceClient:
                 vector = self.vectorize(text, metric="hybrid")
                 if vector and len(vector) > 0:
                     return self.insert(id=id, vector=vector, document=text, metadata=metadata, collection=collection, durability=durability)
-            print(f"RPC Error: {e}")
+            self._rpc_failed(e)
             return False
 
     def delete(self, id: int, collection: str = "") -> bool:
@@ -787,7 +841,7 @@ class HyperspaceClient:
             resp = self.stub.Delete(req, metadata=self.metadata)
             return resp.success
         except grpc.RpcError as e:
-            print(f"RPC Error: {e}")
+            self._rpc_failed(e)
             return False
 
     def vectorize(self, text: str, metric: str = "l2") -> List[float]:
@@ -795,39 +849,41 @@ class HyperspaceClient:
         try:
             resp = self.stub.Vectorize(req, metadata=self.metadata)
             return list(resp.vector)
-        except grpc.RpcError:
-            import urllib.request
-            import json
-            import os
-            api_key = (
-                os.environ.get("YAR_API_KEY")
-                or os.environ.get("CDE_API_KEY")
-                or (self.api_key if (self.api_key and self.api_key.startswith("sk_")) else "")
-                or os.environ.get("HYPERSPACE_API_KEY", "")
-            )
-            urls = ["https://the.yar.ink/v1/embeddings", f"http://{self.host.split(':')[0]}:8080/v1/embeddings"]
-            import time
-            for attempt in range(1, 4):
-                for u in urls:
-                    try:
-                        data = json.dumps({"model": "v5_Light", "input": text}).encode("utf-8")
-                        req_http = urllib.request.Request(
-                            u,
-                            data=data,
-                            headers={
-                                "Content-Type": "application/json",
-                                "Authorization": f"Bearer {api_key}",
-                                "User-Agent": "HyperspacePythonSDK/3.1.6"
-                            }
-                        )
-                        with urllib.request.urlopen(req_http, timeout=10) as response:
-                            res = json.loads(response.read().decode("utf-8"))
-                            if "data" in res and len(res["data"]) > 0 and "embedding" in res["data"][0]:
-                                return res["data"][0]["embedding"]
-                    except Exception:
-                        continue
-                time.sleep(0.5 * attempt)
-            return []
+        except grpc.RpcError as e:
+            if e.code() not in (grpc.StatusCode.UNIMPLEMENTED, grpc.StatusCode.FAILED_PRECONDITION):
+                self._rpc_failed(e)
+                return []
+            vector = self._vectorize_over_http(text)
+            if not vector:
+                self._rpc_failed(e)
+            return vector
+
+    def _vectorize_over_http(self, text: str) -> List[float]:
+        """Embedding services used when the server has no embedding engine.
+
+        Text goes to the YAR cloud only if a key for it is configured (``YAR_API_KEY``,
+        ``CDE_API_KEY`` or an ``sk_`` client key). The database key is never sent.
+        """
+        import json
+        import urllib.request
+        cloud_key = (
+            os.environ.get("YAR_API_KEY")
+            or os.environ.get("CDE_API_KEY")
+            or (self.api_key if (self.api_key and self.api_key.startswith("sk_")) else None)
+        )
+        targets = [(f"http://{self.host.split(':')[0]}:8080/v1/embeddings", {})]
+        if cloud_key:
+            targets.insert(0, ("https://the.yar.ink/v1/embeddings", {"Authorization": f"Bearer {cloud_key}"}))
+        data = json.dumps({"model": "v5_Light", "input": text}).encode("utf-8")
+        for url, auth in targets:
+            request = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json", **auth})
+            try:
+                with urllib.request.urlopen(request, timeout=10) as response:
+                    body = json.loads(response.read().decode("utf-8"))
+                return body["data"][0]["embedding"]
+            except (OSError, ValueError, KeyError, IndexError) as err:
+                logger.debug("Embedding service %s: %s", url, err)
+        return []
 
     def batch_insert(self, vectors: List[List[float]], ids: List[int], metadatas: List[Dict[str, str]] = None, typed_metadatas: List[Dict[str, object]] = None, collection: str = "", durability: int = Durability.DEFAULT) -> bool:
         if len(vectors) != len(ids):
@@ -873,10 +929,10 @@ class HyperspaceClient:
             resp = self.stub.BatchInsert(req, metadata=self.metadata)
             return resp.success
         except grpc.RpcError as e:
-            print(f"RPC Error: {e}")
+            self._rpc_failed(e)
             return False
 
-    def search(self, vector: List[float] = None, query_text: str = None, top_k: int = 10, filter: Dict[str, str] = None, filters: List[Dict] = None, hybrid_query: str = None, hybrid_alpha: float = None, bm25: Dict = None, mrl_dimension: int = None, use_wasserstein: bool = None, collection: str = "", options: Dict = None, use_wave: bool = False, restart_factor: float = None, include_payload: bool = None, ef_search: Optional[int] = None) -> List[Dict]:
+    def search(self, vector: List[float] = None, query_text: str = None, top_k: int = 10, filter: Dict[str, str] = None, filters: List[Dict] = None, hybrid_query: str = None, hybrid_alpha: float = None, bm25: Dict = None, mrl_dimension: int = None, use_wasserstein: bool = None, collection: str = "", options: Dict = None, use_wave: bool = False, restart_factor: float = None, include_payload: bool = None, ef_search: Optional[int] = None, graph_depth: Optional[int] = None, graph_limit: Optional[int] = None) -> List[Dict]:
         if vector is None and query_text is not None:
             if self.embedder is None:
                 raise ValueError("No embedder configured. Please pass 'vector' or init client with an embedder.")
@@ -928,7 +984,8 @@ class HyperspaceClient:
             collection=collection,
             use_wave=use_wave,
             include_payload=include_payload if include_payload is not None else (True if context else False),
-            **self._ef_kwargs(ef_search)
+            **self._ef_kwargs(ef_search),
+            **self._graph_kwargs(graph_depth, graph_limit),
         )
         if filter:
             req.filter.update(filter)
@@ -967,7 +1024,7 @@ class HyperspaceClient:
                     "id": r.id,
                     "distance": r.distance,
                     "metadata": (dict(r.metadata) if r.metadata else {}),
-                    "typed_metadata": dict(r.typed_metadata) if r.typed_metadata else {},
+                    "typed_metadata": self._typed_values(r.typed_metadata),
                 }
                 
                 # Decrypt payload if context is active
@@ -1050,14 +1107,14 @@ class HyperspaceClient:
                     for node_id, score in sorted_nodes[:top_k]
                 ]
             else:
-                print(f"RPC Error: {e}")
+                self._rpc_failed(e)
                 return []
 
-    def search_text(self, text: str, top_k: int = 10, filter: Dict[str, str] = None, filters: List[Dict] = None, hybrid_alpha: float = None, bm25: Dict = None, collection: str = "", ef_search: Optional[int] = None) -> List[Dict]:
+    def search_text(self, text: str, top_k: int = 10, filter: Dict[str, str] = None, filters: List[Dict] = None, hybrid_alpha: float = None, bm25: Dict = None, collection: str = "", ef_search: Optional[int] = None, graph_depth: Optional[int] = None, graph_limit: Optional[int] = None) -> List[Dict]:
         if collection in self.collection_keys:
             if self.embedder is None:
                 raise ValueError("Cannot search text in encrypted collection without an embedder. Please configure an embedder or use search() directly with a vector.")
-            return self.search(query_text=text, top_k=top_k, filter=filter, filters=filters, hybrid_alpha=hybrid_alpha, bm25=bm25, collection=collection, ef_search=ef_search)
+            return self.search(query_text=text, top_k=top_k, filter=filter, filters=filters, hybrid_alpha=hybrid_alpha, bm25=bm25, collection=collection, ef_search=ef_search, graph_depth=graph_depth, graph_limit=graph_limit)
 
         proto_filters = [self._to_proto_filter(f) for f in filters] if filters else []
 
@@ -1065,7 +1122,8 @@ class HyperspaceClient:
             text=text,
             top_k=top_k,
             collection=collection,
-            **self._ef_kwargs(ef_search)
+            **self._ef_kwargs(ef_search),
+            **self._graph_kwargs(graph_depth, graph_limit),
         )
         if filter:
             req.filter.update(filter)
@@ -1093,7 +1151,7 @@ class HyperspaceClient:
                     "id": r.id,
                     "distance": r.distance,
                     "metadata": (dict(r.metadata) if r.metadata else {}),
-                    "typed_metadata": dict(r.typed_metadata) if r.typed_metadata else {},
+                    "typed_metadata": self._typed_values(r.typed_metadata),
                     "payload": r.payload.decode('utf-8') if (hasattr(r, "payload") and r.payload) else None
                 }
                 for r in resp.results
@@ -1104,7 +1162,7 @@ class HyperspaceClient:
                 vector = self.vectorize(text, metric="hybrid")
                 if vector and len(vector) > 0:
                     return self.search(vector=vector, top_k=top_k, filter=filter, filters=filters, collection=collection)
-            print(f"RPC Error: {e}")
+            self._rpc_failed(e)
             return []
 
     def search_batch(
@@ -1135,14 +1193,14 @@ class HyperspaceClient:
                             "id": r.id,
                             "distance": r.distance,
                             "metadata": (dict(r.metadata) if r.metadata else {}),
-                            "typed_metadata": dict(r.typed_metadata) if r.typed_metadata else {},
+                            "typed_metadata": self._typed_values(r.typed_metadata),
                         }
                         for r in search_resp.results
                     ]
                 )
             return batch
         except grpc.RpcError as e:
-            print(f"RPC Error: {e}")
+            self._rpc_failed(e)
             return []
 
     def subscribe_to_events(self, types: Optional[List[str]] = None, collection: Optional[str] = None) -> Iterator[Dict]:
@@ -1166,7 +1224,7 @@ class HyperspaceClient:
                         "logical_clock": ev.vector_inserted.logical_clock,
                         "origin_node_id": ev.vector_inserted.origin_node_id,
                         "metadata": dict(ev.vector_inserted.metadata),
-                        "typed_metadata": dict(ev.vector_inserted.typed_metadata),
+                        "typed_metadata": self._typed_values(ev.vector_inserted.typed_metadata),
                     }
                 elif ev.HasField("vector_deleted"):
                     payload = {
@@ -1180,7 +1238,7 @@ class HyperspaceClient:
                     "payload": payload,
                 }
         except grpc.RpcError as e:
-            print(f"RPC Error: {e}")
+            self._rpc_failed(e)
             return
 
     def trigger_vacuum(self) -> bool:
@@ -1188,7 +1246,7 @@ class HyperspaceClient:
             self.stub.TriggerVacuum(hyperspace_pb2.Empty(), metadata=self.metadata)
             return True
         except grpc.RpcError as e:
-            print(f"RPC Error: {e}")
+            self._rpc_failed(e)
             return False
 
     def rebuild_index(self, collection: str, filter_query: Dict[str, object] = None) -> bool:
@@ -1204,7 +1262,7 @@ class HyperspaceClient:
             self.stub.RebuildIndex(req, metadata=self.metadata)
             return True
         except grpc.RpcError as e:
-            print(f"RPC Error: {e}")
+            self._rpc_failed(e)
             return False
 
     def trigger_snapshot(self) -> bool:
@@ -1212,7 +1270,7 @@ class HyperspaceClient:
             resp = self.stub.TriggerSnapshot(hyperspace_pb2.Empty(), metadata=self.metadata)
             return True
         except grpc.RpcError as e:
-            print(f"RPC Error: {e}")
+            self._rpc_failed(e)
             return False
 
 
@@ -1227,7 +1285,7 @@ class HyperspaceClient:
                 "count": resp.count
             }
         except grpc.RpcError as e:
-            print(f"RPC Error: {e}")
+            self._rpc_failed(e)
             return {}
 
     def get_node(self, id: int, layer: int = 0, collection: str = "") -> Dict:
@@ -1239,10 +1297,10 @@ class HyperspaceClient:
                 "layer": resp.layer,
                 "neighbors": list(resp.neighbors),
                 "metadata": dict(resp.metadata),
-                "typed_metadata": dict(resp.typed_metadata),
+                "typed_metadata": self._typed_values(resp.typed_metadata),
             }
         except grpc.RpcError as e:
-            print(f"RPC Error: {e}")
+            self._rpc_failed(e)
             return {}
 
     def get_neighbors(self, id: int, layer: int = 0, limit: int = 64, offset: int = 0, collection: str = "") -> List[Dict]:
@@ -1257,12 +1315,12 @@ class HyperspaceClient:
                     "layer": n.layer,
                     "neighbors": list(n.neighbors),
                     "metadata": dict(n.metadata),
-                    "typed_metadata": dict(n.typed_metadata),
+                    "typed_metadata": self._typed_values(n.typed_metadata),
                 }
                 for n in resp.neighbors
             ]
         except grpc.RpcError as e:
-            print(f"RPC Error: {e}")
+            self._rpc_failed(e)
             return []
 
     def get_concept_parents(self, id: int, layer: int = 0, limit: int = 32, collection: str = "") -> List[Dict]:
@@ -1277,12 +1335,12 @@ class HyperspaceClient:
                     "layer": n.layer,
                     "neighbors": list(n.neighbors),
                     "metadata": dict(n.metadata),
-                    "typed_metadata": dict(n.typed_metadata),
+                    "typed_metadata": self._typed_values(n.typed_metadata),
                 }
                 for n in resp.parents
             ]
         except grpc.RpcError as e:
-            print(f"RPC Error: {e}")
+            self._rpc_failed(e)
             return []
 
     def traverse(self, start_id: int, max_depth: int = 2, max_nodes: int = 256, layer: int = 0, traversal_mode: int = 0, filter: Dict[str, str] = None, filters: List[Dict] = None, collection: str = "") -> List[Dict]:
@@ -1335,12 +1393,12 @@ class HyperspaceClient:
                     "layer": n.layer,
                     "neighbors": list(n.neighbors),
                     "metadata": dict(n.metadata),
-                    "typed_metadata": dict(n.typed_metadata),
+                    "typed_metadata": self._typed_values(n.typed_metadata),
                 }
                 for n in resp.nodes
             ]
         except grpc.RpcError as e:
-            print(f"RPC Error: {e}")
+            self._rpc_failed(e)
             return []
 
     def find_semantic_clusters(self, layer: int = 0, min_cluster_size: int = 3, max_clusters: int = 32, max_nodes: int = 10000, collection: str = "") -> List[List[int]]:
@@ -1355,7 +1413,7 @@ class HyperspaceClient:
             resp = self.stub.FindSemanticClusters(req, metadata=self.metadata)
             return [list(cluster.node_ids) for cluster in resp.clusters]
         except grpc.RpcError as e:
-            print(f"RPC Error: {e}")
+            self._rpc_failed(e)
             return []
 
     def sync_handshake(self, collection: str, client_buckets: list, client_logical_clock: int = 0, client_count: int = 0) -> dict:
@@ -1381,7 +1439,7 @@ class HyperspaceClient:
                 "in_sync": resp.in_sync
             }
         except grpc.RpcError as e:
-            print(f"RPC Error in sync_handshake: {e}")
+            self._rpc_failed(e)
             return {}
 
     def sync_pull(self, collection: str, bucket_indices: list):
@@ -1403,7 +1461,7 @@ class HyperspaceClient:
                     "bucket_index": item.bucket_index
                 }
         except grpc.RpcError as e:
-            print(f"RPC Error in sync_pull: {e}")
+            self._rpc_failed(e)
 
     def exists(self, name: str) -> bool:
         try:
@@ -1422,13 +1480,11 @@ class HyperspaceClient:
                 yield {
                     "total_collections": ev.total_collections,
                     "total_vectors": ev.total_vectors,
+                    "total_memory_mb": ev.total_memory_mb,
                     "qps": ev.qps,
-                    "cpu_usage": ev.cpu_usage,
-                    "ram_usage_mb": ev.ram_usage_mb,
-                    "latency_p99_ms": ev.latency_p99_ms
                 }
         except grpc.RpcError as e:
-            print(f"RPC Error in get_metrics: {e}")
+            self._rpc_failed(e)
             return
 
     def search_multi_collection(self, query: List[float], collections: List[str], top_k: int = 10, ef_search: Optional[int] = None) -> Dict[str, List[Dict]]:
@@ -1447,13 +1503,13 @@ class HyperspaceClient:
                         "id": r.id,
                         "distance": r.distance,
                         "metadata": (dict(r.metadata) if r.metadata else {}),
-                        "typed_metadata": dict(r.typed_metadata) if r.typed_metadata else {}
+                        "typed_metadata": self._typed_values(r.typed_metadata)
                     }
                     for r in search_resp.results
                 ]
             return result
         except grpc.RpcError as e:
-            print(f"RPC Error in search_multi_collection: {e}")
+            self._rpc_failed(e)
             return {}
 
     def search_multi_collection_text(self, text: str, collections: List[str], top_k: int = 10, ef_search: Optional[int] = None) -> Dict[str, List[Dict]]:
@@ -1470,7 +1526,7 @@ class HyperspaceClient:
             self.stub.TriggerReconsolidation(req, metadata=self.metadata)
             return True
         except grpc.RpcError as e:
-            print(f"RPC Error in trigger_reconsolidation: {e}")
+            self._rpc_failed(e)
             return False
 
 
@@ -1511,12 +1567,12 @@ class HyperspaceClient:
                     "id": p.id,
                     "vector": list(p.vector),
                     "metadata": dict(p.metadata),
-                    "typed_metadata": dict(p.typed_metadata)
+                    "typed_metadata": self._typed_values(p.typed_metadata)
                 }
                 for p in resp.points
             ]
         except grpc.RpcError as e:
-            print(f"RPC Error in get_points: {e}")
+            self._rpc_failed(e)
             return []
 
     def get_subsumption_tree(self, root_id: int, max_depth: int = 3, collection: str = "") -> List[Dict]:
@@ -1539,7 +1595,7 @@ class HyperspaceClient:
                 for n in resp.nodes
             ]
         except grpc.RpcError as e:
-            print(f"RPC Error in get_subsumption_tree: {e}")
+            self._rpc_failed(e)
             return []
 
     def explore_graph(self, start_id: int, max_depth: int = 2, max_nodes: int = 256, collection: str = "") -> Dict:
@@ -1571,7 +1627,7 @@ class HyperspaceClient:
                 "count": len(nodes)
             }
         except grpc.RpcError as e:
-            print(f"RPC Error in explore_graph: {e}")
+            self._rpc_failed(e)
             return {}
 
     def link(
@@ -1599,7 +1655,7 @@ class HyperspaceClient:
             resp = self.stub.Link(req, metadata=self.metadata)
             return resp.status == "OK"
         except grpc.RpcError as e:
-            print(f"RPC Error in link: {e}")
+            self._rpc_failed(e)
             return False
 
     def link_batch(
@@ -1631,8 +1687,16 @@ class HyperspaceClient:
             resp = self.stub.LinkBatch(req, metadata=self.metadata)
             return resp.edges_linked
         except grpc.RpcError as e:
-            print(f"RPC Error in link_batch: {e}")
+            self._rpc_failed(e)
             return 0
+
+    def get_edges(self, id: int, collection: str = "", limit: int = 1000) -> List[Dict]:
+        """Your edges from and to a point (over the HTTP API), at most 1000: dicts with
+        ``source_id``, ``target_id``, ``relation`` and ``weight``."""
+        from urllib.parse import quote
+        path = f"/api/collections/{quote(collection or 'default', safe='')}/graph/links"
+        answer = self._http("GET", f"{path}?id={int(id)}&limit={int(limit)}")
+        return answer["edges"] if answer else []
 
     def unlink(
         self,
@@ -1654,7 +1718,7 @@ class HyperspaceClient:
             resp = self.stub.Unlink(req, metadata=self.metadata)
             return resp.status == "OK"
         except grpc.RpcError as e:
-            print(f"RPC Error in unlink: {e}")
+            self._rpc_failed(e)
             return False
 
     def induce_edges_from_metadata(
@@ -1706,12 +1770,13 @@ class HyperspaceClient:
             resp = self.stub.InduceEdgesFromMetadata(req, metadata=self.metadata)
             return resp.edges_created
         except grpc.RpcError as e:
-            print(f"RPC Error in induce_edges_from_metadata: {e}")
+            self._rpc_failed(e)
             return 0
 
-    def predict_momentum(self, trajectory_ids: List[int], steps: float = 1.0, collection: str = "", curvature: float = 1.0) -> List[float]:
+    def predict_momentum(self, trajectory_ids: List[int], steps: float = 1.0, collection: str = "", curvature: Optional[float] = None) -> List[float]:
         """
         Client-side trajectory prediction using Koopman/Riemannian math.
+        Without `curvature`, vectors outside the unit ball are treated as Euclidean.
         """
         if len(trajectory_ids) < 2:
             return []
@@ -1723,13 +1788,16 @@ class HyperspaceClient:
         if len(vectors) < 2:
             return []
             
-        from .math import koopman_extrapolate
+        from .math import fitting_curvature, koopman_extrapolate
+        if curvature is None:
+            curvature = fitting_curvature(vectors)
         return koopman_extrapolate(vectors[-2], vectors[-1], steps, c=curvature)
 
-    def get_trust_score(self, trajectory_ids: List[int], collection: str = "", curvature: float = 1.0) -> float:
+    def get_trust_score(self, trajectory_ids: List[int], collection: str = "", curvature: Optional[float] = None) -> float:
         """
         Evaluates the Lyapunov stability of a trajectory.
         Lower values mean more stable/reliable path.
+        Without `curvature`, vectors outside the unit ball are treated as Euclidean.
         """
         pts = self.get_points(trajectory_ids, collection=collection)
         id_to_vec = {p["id"]: p["vector"] for p in pts}
@@ -1738,7 +1806,9 @@ class HyperspaceClient:
         if len(vectors) < 3:
             return 0.0
             
-        from .math import lyapunov_convergence
+        from .math import fitting_curvature, lyapunov_convergence
+        if curvature is None:
+            curvature = fitting_curvature(vectors)
         try:
             return lyapunov_convergence(vectors, c=curvature)
         except Exception:
@@ -1758,7 +1828,8 @@ class HyperspaceClient:
         try:
             resp = self.stub.UpdatePayload(req, metadata=self.metadata)
             return True
-        except grpc.RpcError:
+        except grpc.RpcError as e:
+            self._rpc_failed(e)
             return False
 
     def scroll(self, limit: int, offset: int = 0, filters: Optional[List[Dict]] = None, collection: str = "") -> List[Dict]:
@@ -1776,11 +1847,12 @@ class HyperspaceClient:
                     "id": p.id,
                     "vector": list(p.vector),
                     "metadata": dict(p.metadata),
-                    "typed_metadata": dict(p.typed_metadata)
+                    "typed_metadata": self._typed_values(p.typed_metadata)
                 }
                 for p in resp.points
             ]
-        except grpc.RpcError:
+        except grpc.RpcError as e:
+            self._rpc_failed(e)
             return []
 
     def count(self, filters: Optional[List[Dict]] = None, collection: str = "") -> int:
@@ -1794,7 +1866,8 @@ class HyperspaceClient:
         try:
             resp = self.stub.Count(req, metadata=self.metadata)
             return resp.count
-        except grpc.RpcError:
+        except grpc.RpcError as e:
+            self._rpc_failed(e)
             return 0
 
     def health_check(self) -> str:
@@ -1805,133 +1878,65 @@ class HyperspaceClient:
         except grpc.RpcError:
             return "unreachable"
 
-    def get_cache_stats(self, name: str) -> dict:
-        import urllib.request
+    def _http(self, method: str, path: str, payload: Optional[dict] = None):
+        """Calls the HTTP API. Returns the decoded answer, or None after a failure that is logged
+        because the client was created with raise_errors=False."""
         import json
-        url = f"{self.http_url}/api/collections/{name}/cache/stats"
-        headers = {}
+        import urllib.request
+        headers = {"Content-Type": "application/json"}
         if self.api_key:
-            headers['x-api-key'] = self.api_key
+            headers["x-api-key"] = self.api_key
         if self.user_id:
-            headers['x-hyperspace-user-id'] = self.user_id
-            
-        req = urllib.request.Request(url, headers=headers, method='GET')
+            headers["x-hyperspace-user-id"] = self.user_id
+        data = None if payload is None else json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(self.http_url + path, data=data, headers=headers, method=method)
         try:
             with urllib.request.urlopen(req) as response:
-                return json.loads(response.read().decode('utf-8'))
-        except Exception as e:
-            print(f"Error in get_cache_stats: {e}")
-            return {}
+                body = response.read()
+        except OSError as e:  # URLError and HTTPError are subclasses
+            if self.raise_errors:
+                raise
+            logger.error("%s %s failed: %s", method, path, e)
+            return None
+        try:
+            return json.loads(body) if body else {}
+        except ValueError:  # some endpoints answer with a line of text
+            return {"status": body.decode("utf-8", "replace")}
+
+    @staticmethod
+    def _cache_path(name: str, action: str) -> str:
+        from urllib.parse import quote
+        return f"/api/collections/{quote(name, safe='')}/cache/{action}"
+
+    def get_cache_stats(self, name: str) -> dict:
+        return self._http("GET", self._cache_path(name, "stats")) or {}
 
     def clear_cache(self, name: str) -> bool:
-        import urllib.request
-        import json
-        url = f"{self.http_url}/api/collections/{name}/cache/clear"
-        headers = {'Content-Type': 'application/json'}
-        if self.api_key:
-            headers['x-api-key'] = self.api_key
-        if self.user_id:
-            headers['x-hyperspace-user-id'] = self.user_id
-            
-        data = json.dumps({}).encode('utf-8')
-        req = urllib.request.Request(url, data=data, headers=headers, method='POST')
-        try:
-            with urllib.request.urlopen(req) as response:
-                res_data = json.loads(response.read().decode('utf-8'))
-                return res_data.get("status") == "success"
-        except Exception as e:
-            print(f"Error in clear_cache: {e}")
-            return False
+        return self._http("POST", self._cache_path(name, "clear"), {}) is not None
 
     def update_cache_config(self, name: str, policy: str, ann_threshold: Optional[float] = None) -> bool:
-        import urllib.request
-        import json
-        url = f"{self.http_url}/api/collections/{name}/cache/config"
-        headers = {'Content-Type': 'application/json'}
-        if self.api_key:
-            headers['x-api-key'] = self.api_key
-        if self.user_id:
-            headers['x-hyperspace-user-id'] = self.user_id
-            
         payload = {"policy": policy}
         if ann_threshold is not None:
             payload["ann_threshold"] = ann_threshold
-            
-        data = json.dumps(payload).encode('utf-8')
-        req = urllib.request.Request(url, data=data, headers=headers, method='POST')
-        try:
-            with urllib.request.urlopen(req) as response:
-                res_data = json.loads(response.read().decode('utf-8'))
-                return res_data.get("status") == "success"
-        except Exception as e:
-            print(f"Error in update_cache_config: {e}")
-            return False
+        return self._http("POST", self._cache_path(name, "config"), payload) is not None
 
     def start_run(self, session_id: str, task_description: str) -> bool:
-        import urllib.request
-        import json
-        url = f"{self.http_url}/api/admin/runs/start"
-        headers = {'Content-Type': 'application/json'}
-        if self.api_key:
-            headers['x-api-key'] = self.api_key
-        if self.user_id:
-            headers['x-hyperspace-user-id'] = self.user_id
-            
         payload = {"session_id": session_id, "task_description": task_description}
-        data = json.dumps(payload).encode('utf-8')
-        req = urllib.request.Request(url, data=data, headers=headers, method='POST')
-        try:
-            with urllib.request.urlopen(req) as response:
-                return response.status == 200
-        except Exception as e:
-            print(f"Error in start_run: {e}")
-            return False
+        return self._http("POST", "/api/admin/runs/start", payload) is not None
 
     def step_run(self, session_id: str, x: float, y: float, metadata: Optional[dict] = None) -> bool:
-        import urllib.request
-        import json
-        url = f"{self.http_url}/api/admin/runs/step"
-        headers = {'Content-Type': 'application/json'}
-        if self.api_key:
-            headers['x-api-key'] = self.api_key
-        if self.user_id:
-            headers['x-hyperspace-user-id'] = self.user_id
-            
         payload = {"session_id": session_id, "x": x, "y": y}
         if metadata is not None:
             payload["metadata"] = metadata
-        data = json.dumps(payload).encode('utf-8')
-        req = urllib.request.Request(url, data=data, headers=headers, method='POST')
-        try:
-            with urllib.request.urlopen(req) as response:
-                return response.status == 200
-        except Exception as e:
-            print(f"Error in step_run: {e}")
-            return False
+        return self._http("POST", "/api/admin/runs/step", payload) is not None
 
     def end_run(self, session_id: str, status: str, final_score: Optional[float] = None, lyapunov_stability: Optional[float] = None) -> bool:
-        import urllib.request
-        import json
-        url = f"{self.http_url}/api/admin/runs/end"
-        headers = {'Content-Type': 'application/json'}
-        if self.api_key:
-            headers['x-api-key'] = self.api_key
-        if self.user_id:
-            headers['x-hyperspace-user-id'] = self.user_id
-            
         payload = {"session_id": session_id, "status": status}
         if final_score is not None:
             payload["final_score"] = final_score
         if lyapunov_stability is not None:
             payload["lyapunov_stability"] = lyapunov_stability
-        data = json.dumps(payload).encode('utf-8')
-        req = urllib.request.Request(url, data=data, headers=headers, method='POST')
-        try:
-            with urllib.request.urlopen(req) as response:
-                return response.status == 200
-        except Exception as e:
-            print(f"Error in end_run: {e}")
-            return False
+        return self._http("POST", "/api/admin/runs/end", payload) is not None
 
     def verify_generation(
         self,

@@ -1,0 +1,106 @@
+syntax = "proto3";
+
+package hyperspace.replication;
+
+import "hyperspace.proto";
+
+// Server-to-server replication. Clients that only want change notifications use
+// Database.SubscribeToEvents.
+service Replication {
+  // Streams everything a follower needs to become and stay a copy of the leader: a full
+  // snapshot when its position is unknown to the leader, then every change in order.
+  rpc Follow(FollowRequest) returns (stream FollowEvent);
+}
+
+message FollowRequest {
+  // Position after the last applied change, as given by the leader. Empty: start over.
+  string epoch = 1;
+  uint64 next_sequence = 2;
+  // Only the collections of this user (all when empty).
+  string user_id = 3;
+}
+
+message FollowEvent {
+  oneof event {
+    SnapshotBegin snapshot_begin = 1;
+    CollectionInfo collection_begin = 2;
+    PointBatch points = 3;
+    CollectionEnd collection_end = 4;
+    // From here on the follower continues with `changes`.
+    Position snapshot_end = 5;
+    ChangeBatch changes = 6;
+    // All user edges of the collection sent before, possibly in several messages; sent
+    // between its points and its end.
+    EdgeBatch edges = 7;
+  }
+}
+
+message Position {
+  string epoch = 1;
+  uint64 next_sequence = 2;
+}
+
+message SnapshotBegin {}
+
+message CollectionInfo {
+  // Internal name, `{user}_{collection}`.
+  string name = 1;
+  hyperspace.CollectionSchema schema = 2;
+  string quantization = 3;
+  // 0: single-shard engine.
+  uint32 shards = 4;
+}
+
+message Point {
+  uint32 id = 1;
+  repeated double vector = 2;
+  map<string, string> metadata = 3;
+  optional bytes payload = 4;
+}
+
+message PointBatch {
+  uint64 logical_clock = 1;
+  repeated Point points = 2;
+}
+
+message CollectionEnd {}
+
+message PayloadBatch {
+  string collection = 1;
+  repeated Payload payloads = 2;
+}
+
+message Payload {
+  uint32 id = 1;
+  bytes data = 2;
+}
+
+message Edge {
+  uint32 source = 1;
+  uint32 target = 2;
+  uint32 relation = 3;
+  float weight = 4;
+}
+
+message EdgeBatch {
+  string collection = 1;
+  repeated Edge linked = 2;
+  repeated Edge unlinked = 3;
+}
+
+message Change {
+  oneof change {
+    hyperspace.ReplicationLog log = 1;
+    CollectionInfo created = 2;
+    PayloadBatch payloads = 3;
+    EdgeBatch edges = 4;
+  }
+}
+
+// Also sent empty every few seconds, so a follower knows that it is up to date.
+message ChangeBatch {
+  Position next = 1;
+  repeated Change changes = 2;
+  // Sequence after the leader's latest change: what is missing up to it is the lag.
+  uint64 head = 3;
+}

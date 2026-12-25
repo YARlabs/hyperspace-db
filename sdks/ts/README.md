@@ -534,6 +534,7 @@ const edgesLinked = await client.linkBatch([
 console.log(`Loaded ${edgesLinked} edges into CSR graph`);
 
 // Delete an edge with zero-lag invalidation
+const edges = await client.getEdges(1, "my_collection"); // edges from and to point 1
 await client.unlink(1, 2, "OWNS", "my_collection");
 ```
 

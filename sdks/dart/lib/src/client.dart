@@ -146,9 +146,11 @@ class HyperspaceClient {
     return mv;
   }
 
-  Future<void> close() async {
-    await _channel.shutdown();
-  }
+  /// Closes the connection. Calls in progress get up to five seconds to finish; event
+  /// streams, which have no end of their own, are then cancelled.
+  Future<void> close() => _channel
+      .shutdown()
+      .timeout(const Duration(seconds: 5), onTimeout: _channel.terminate);
 
   /// gRPC metadata of a `CreateCollection` call (`x-quantization-level`, `x-expected-vectors`).
   static Map<String, String> createCollectionMetadata(
@@ -362,6 +364,11 @@ class HyperspaceClient {
     bool useWave = false,
     double? restartFactor,
     int? efSearch,
+
+    /// Also return the points that your edges connect to the hits within this many steps
+    /// (at most 5), at most [graphLimit] of them (default 50).
+    int? graphDepth,
+    int? graphLimit,
   }) async {
     final metric = _collectionMetrics[collection] ?? "l2";
     final context = await _getEncryptionContext(collection,
@@ -429,6 +436,8 @@ class HyperspaceClient {
     if (componentWeights != null) req.componentWeights.addAll(componentWeights);
     if (useWave) req.useWave = useWave;
     if (efSearch != null) req.efSearch = checkEfSearch(efSearch);
+    if (graphDepth != null) req.graphDepth = graphDepth;
+    if (graphLimit != null) req.graphLimit = graphLimit;
 
     final resp = await _stub.search(req);
 

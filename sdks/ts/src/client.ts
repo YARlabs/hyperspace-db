@@ -57,12 +57,28 @@ export interface Filter {
     match?: { key: string, value: string };
     prefix?: { key: string, prefix: string };
     range?: { key: string, gte?: number, lte?: number };
-    inCone?: { axes: number[], apertures: number[], cen: number[] };
+    /** `cen` is a tolerance; a list is accepted for older code, its first number counts. */
+    inCone?: { axes: number[], apertures: number[], cen: number | number[] };
     inBall?: { center: number[], radius: number };
     inBox?: { minBounds: number[], maxBounds: number[] };
     and?: Filter[];
     or?: Filter[];
     not?: Filter;
+}
+
+/** A directed edge; `relation` is a known name or the number of a custom one. */
+export interface Edge {
+    sourceId: number;
+    targetId: number;
+    relation: string;
+    weight: number;
+}
+
+export interface Point {
+    id: number;
+    vector: number[];
+    metadata: { [key: string]: string };
+    typedMetadata: { [key: string]: TypedMetadataValue };
 }
 
 export interface SearchResult {
@@ -146,13 +162,10 @@ export interface CollectionStats {
 }
 
 export interface SystemMetrics {
-    cpuUsage: number;
-    ramUsageMb: number;
+    totalCollections: number;
     totalVectors: number;
-    activeCollections: number;
-    uptimeSeconds: number;
-    networkRxBytes: number;
-    networkTxBytes: number;
+    totalMemoryMb: number;
+    qps: number;
 }
 
 export interface CollectionConfig {
@@ -315,6 +328,7 @@ export const HyperbolicMath = {
 };
 
 export class HyperspaceClient {
+    private readonly secure: boolean;
     private client: DatabaseClient;
     private metadata: grpc.Metadata;
     private host: string;
@@ -397,7 +411,7 @@ export class HyperspaceClient {
             const c = new hyperspace_pb.InCone();
             c.setAxesList(f.inCone.axes);
             c.setAperturesList(f.inCone.apertures);
-            c.setCen(f.inCone.cen[0] || 0);
+            c.setCen((Array.isArray(f.inCone.cen) ? f.inCone.cen[0] : f.inCone.cen) || 0);
             pf.setInCone(c);
         } else if (f.inBall) {
             const b = new hyperspace_pb.InBall();
@@ -459,7 +473,9 @@ export class HyperspaceClient {
     constructor(host: string = 'localhost:50051', apiKey?: string, userId?: string, clientOptions?: { compactVectors?: boolean }) {
         this.compactVectors = clientOptions?.compactVectors ?? false;
         const cleanHost = host.replace(/^https?:\/\//, '').replace(/\/$/, '');
-        const isSecure = cleanHost.endsWith(':443') || (!cleanHost.includes('localhost') && !cleanHost.includes('127.0.0.1') && !cleanHost.includes(':50051') && !cleanHost.includes(':50050') && cleanHost.includes('.'));
+        // `http://` and `https://` decide; without them the address does.
+        const isSecure = /^https:/.test(host) || !/^http:/.test(host) && (cleanHost.endsWith(':443') || (!cleanHost.includes('localhost') && !cleanHost.includes('127.0.0.1') && !cleanHost.includes(':50051') && !cleanHost.includes(':50050') && cleanHost.includes('.')));
+        this.secure = isSecure;
         const formattedHost = isSecure && !cleanHost.includes(':') ? `${cleanHost}:443` : cleanHost;
         this.host = formattedHost;
         this.apiKey = apiKey;
@@ -759,7 +775,7 @@ export class HyperspaceClient {
             this.registerCollectionKey(name, encryptionKey, metric, noiseSigma, schema);
         }
         if (quantization) {
-            const url = HyperspaceClient.collectionsHttpUrl(this.host);
+            const url = `${this.resolveHttpBaseUrl()}/api/collections`;
             const comp = schema.components && schema.components[0];
             const payload: any = {
                 name,
@@ -915,7 +931,75 @@ export class HyperspaceClient {
         });
     }
 
-    public getPoints(ids: number[], collection: string = ''): Promise<{id: number, vector: number[], metadata: {[key: string]: string}}[]> {
+    /** Changes the given metadata keys of a point; the others stay. */
+    public async updatePayload(
+        id: number,
+        metadata: { [key: string]: string } = {},
+        collection: string = '',
+        typedMetadata: { [key: string]: TypedMetadataValue } = {},
+    ): Promise<boolean> {
+        const req = new UpdatePayloadRequest();
+        req.setCollection(collection);
+        req.setId(id);
+        const context = await this._getEncryptionContext(collection);
+        const name = (key: string) => (context ? this.hashMetadataKey(key, context.hmacKey) : key);
+        for (const key in metadata) {
+            const value = metadata[key];
+            req.getMetadataMap().set(name(key), context ? this.hashMetadataValue(value, context.hmacKey) : value);
+        }
+        for (const key in typedMetadata) {
+            const value = typedMetadata[key];
+            const sent = context ? this.hashMetadataValue(String(value), context.hmacKey) : value;
+            req.getTypedMetadataMap().set(name(key), HyperspaceClient.toProtoMetadataValue(sent));
+        }
+        return new Promise((resolve, reject) => {
+            this.client.updatePayload(req, this.metadata, (err) => (err ? reject(err) : resolve(true)));
+        });
+    }
+
+    /** A page of at most 1000 points, optionally only those that match all filters. */
+    public async scroll(limit: number, offset: number = 0, collection: string = '', filters: Filter[] = []): Promise<Point[]> {
+        const req = new ScrollRequest();
+        req.setCollection(collection);
+        req.setLimit(limit);
+        req.setOffset(offset);
+        req.setFiltersList(await this.filtersFor(collection, filters));
+        return new Promise((resolve, reject) => {
+            this.client.scroll(req, this.metadata, (err, resp) => {
+                if (err) return reject(err);
+                resolve(resp.getPointsList().map((p) => ({
+                    id: p.getId(),
+                    vector: p.getVectorList().length ? p.getVectorList() : p.getVectorF32List(),
+                    metadata: Object.fromEntries(p.getMetadataMap().toArray()),
+                    typedMetadata: HyperspaceClient.parseTypedMetadata(p.getTypedMetadataMap()),
+                })));
+            });
+        });
+    }
+
+    /** Number of points, optionally only those that match all filters. */
+    public async count(collection: string = '', filters: Filter[] = []): Promise<number> {
+        const req = new CountRequest();
+        req.setCollection(collection);
+        req.setFiltersList(await this.filtersFor(collection, filters));
+        return new Promise((resolve, reject) => {
+            this.client.count(req, this.metadata, (err, resp) => (err ? reject(err) : resolve(resp.getCount())));
+        });
+    }
+
+    /** Status of the server; rejects when it cannot be reached. */
+    public healthCheck(): Promise<string> {
+        return new Promise((resolve, reject) => {
+            this.client.healthCheck(new Empty(), this.metadata, (err, resp) => (err ? reject(err) : resolve(resp.getStatus())));
+        });
+    }
+
+    private async filtersFor(collection: string, filters: Filter[]): Promise<hyperspace_pb.Filter[]> {
+        const context = filters.length ? await this._getEncryptionContext(collection) : null;
+        return (context ? this._encryptFilters(filters, context) : filters).map((f) => this.toProtoFilter(f));
+    }
+
+    public getPoints(ids: number[], collection: string = ''): Promise<Point[]> {
         return new Promise((resolve, reject) => {
             const req = new GetPointsRequest();
             req.setCollection(collection);
@@ -926,7 +1010,8 @@ export class HyperspaceClient {
                 const points = resp.getPointsList().map((p: any) => ({
                     id: p.getId(),
                     vector: p.getVectorList(),
-                    metadata: p.getMetadataMap().toObject()
+                    metadata: Object.fromEntries(p.getMetadataMap().toArray()) as { [key: string]: string },
+                    typedMetadata: HyperspaceClient.parseTypedMetadata(p.getTypedMetadataMap()),
                 }));
                 resolve(points);
             });
@@ -1091,18 +1176,25 @@ export class HyperspaceClient {
                 });
             });
         } catch (grpcErr: any) {
-            const urls = [
-                'https://the.yar.ink/v1/embeddings',
-                `http://${this.host.split(':')[0]}:8080/v1/embeddings`
+            // Only when the server has no embedding engine. Text goes to the YAR cloud only if a
+            // key for it is configured, and the database key is never sent anywhere.
+            if (grpcErr?.code !== grpc.status.UNIMPLEMENTED && grpcErr?.code !== grpc.status.FAILED_PRECONDITION) {
+                throw grpcErr;
+            }
+            const cloudKey = process.env.YAR_API_KEY || process.env.CDE_API_KEY || (this.apiKey?.startsWith('sk_') ? this.apiKey : '');
+            const targets: Array<{ url: string; auth: Record<string, string> }> = [
+                { url: `http://${this.host.split(':')[0]}:8080/v1/embeddings`, auth: {} }
             ];
-            const apiKey = process.env.YAR_API_KEY || process.env.CDE_API_KEY || ((this.apiKey && this.apiKey.startsWith('sk_')) ? this.apiKey : '') || process.env.HYPERSPACE_API_KEY || '';
-            for (const url of urls) {
+            if (cloudKey) {
+                targets.unshift({ url: 'https://the.yar.ink/v1/embeddings', auth: { 'Authorization': `Bearer ${cloudKey}` } });
+            }
+            for (const { url, auth } of targets) {
                 try {
                     const res = await fetch(url, {
                         method: 'POST',
                         headers: {
                             'Content-Type': 'application/json',
-                            'Authorization': `Bearer ${apiKey}`
+                            ...auth
                         },
                         body: JSON.stringify({
                             model: 'v5_Light',
@@ -1178,7 +1270,11 @@ export class HyperspaceClient {
             useWave?: boolean,
             restartFactor?: number,
             /** Per-request HNSW beam width (server >= 4.2.5); omitted = collection default. */
-            efSearch?: number
+            efSearch?: number,
+            /** Also return the points that your edges connect to the hits within this many steps (at most 5). */
+            graphDepth?: number,
+            /** At most this many connected points (default 50). */
+            graphLimit?: number
         }
     ): Promise<SearchResult[]> {
         return new Promise(async (resolve, reject) => {
@@ -1243,6 +1339,8 @@ export class HyperspaceClient {
                 if (options?.useWasserstein !== undefined) req.setUseWasserstein(options.useWasserstein);
                 if (includePayload !== undefined) req.setIncludePayload(includePayload);
                 if (options?.efSearch !== undefined) req.setEfSearch(HyperspaceClient.checkEfSearch(options.efSearch));
+                if (options?.graphDepth !== undefined) req.setGraphDepth(options.graphDepth);
+                if (options?.graphLimit !== undefined) req.setGraphLimit(options.graphLimit);
                 
                 if (options?.componentWeights) {
                     const map = req.getComponentWeightsMap();
@@ -1310,7 +1408,11 @@ export class HyperspaceClient {
             hybridAlpha?: number,
             includePayload?: boolean,
             /** Per-request HNSW beam width (server >= 4.2.5). */
-            efSearch?: number
+            efSearch?: number,
+            /** Also return the points that your edges connect to the hits within this many steps (at most 5). */
+            graphDepth?: number,
+            /** At most this many connected points (default 50). */
+            graphLimit?: number
         }
     ): Promise<SearchResult[]> {
         if (this.collectionKeys[collection]) {
@@ -1327,6 +1429,8 @@ export class HyperspaceClient {
             req.setTopK(topK);
             req.setCollection(collection);
             if (options?.efSearch !== undefined) req.setEfSearch(HyperspaceClient.checkEfSearch(options.efSearch));
+            if (options?.graphDepth !== undefined) req.setGraphDepth(options.graphDepth);
+            if (options?.graphLimit !== undefined) req.setGraphLimit(options.graphLimit);
 
             if (options?.filters) {
                 req.setFiltersList(options.filters.map(f => this.toProtoFilter(f)));
@@ -1746,8 +1850,7 @@ export class HyperspaceClient {
     }
 
     public async getCacheStats(name: string): Promise<any> {
-        const ip = this.host.split(':')[0];
-        const url = `http://${ip}:50050/api/collections/${name}/cache/stats`;
+        const url = `${this.resolveHttpBaseUrl()}/api/collections/${encodeURIComponent(name)}/cache/stats`;
         const headers: { [key: string]: string } = {};
         if (this.apiKey) headers['x-api-key'] = this.apiKey;
         if (this.userId) headers['x-hyperspace-user-id'] = this.userId;
@@ -1760,8 +1863,7 @@ export class HyperspaceClient {
     }
 
     public async clearCache(name: string): Promise<boolean> {
-        const ip = this.host.split(':')[0];
-        const url = `http://${ip}:50050/api/collections/${name}/cache/clear`;
+        const url = `${this.resolveHttpBaseUrl()}/api/collections/${encodeURIComponent(name)}/cache/clear`;
         const headers: { [key: string]: string } = { 'Content-Type': 'application/json' };
         if (this.apiKey) headers['x-api-key'] = this.apiKey;
         if (this.userId) headers['x-hyperspace-user-id'] = this.userId;
@@ -1779,8 +1881,7 @@ export class HyperspaceClient {
     }
 
     public async updateCacheConfig(name: string, policy: string, annThreshold?: number): Promise<boolean> {
-        const ip = this.host.split(':')[0];
-        const url = `http://${ip}:50050/api/collections/${name}/cache/config`;
+        const url = `${this.resolveHttpBaseUrl()}/api/collections/${encodeURIComponent(name)}/cache/config`;
         const headers: { [key: string]: string } = { 'Content-Type': 'application/json' };
         if (this.apiKey) headers['x-api-key'] = this.apiKey;
         if (this.userId) headers['x-hyperspace-user-id'] = this.userId;
@@ -1833,10 +1934,10 @@ export class HyperspaceClient {
         });
     }
 
-    public getMetrics(onData: (data: any) => void, onError?: (err: Error) => void): grpc.ClientReadableStream<any> {
+    public getMetrics(onData: (data: SystemMetrics) => void, onError?: (err: Error) => void): grpc.ClientReadableStream<any> {
         const req = new MonitorRequest();
         const stream = this.client.monitor(req, this.metadata);
-        stream.on('data', onData);
+        stream.on('data', (stats: hyperspace_pb.SystemStats) => onData(stats.toObject()));
         if (onError) {
             stream.on('error', onError);
         }
@@ -1979,6 +2080,28 @@ export class HyperspaceClient {
         });
     }
 
+    /** Your edges from and to a point (over the HTTP API), at most 1000. */
+    public async getEdges(id: number, collection: string = '', limit: number = 1000): Promise<Edge[]> {
+        const name = encodeURIComponent(collection || 'default');
+        const url = `${this.resolveHttpBaseUrl()}/api/collections/${name}/graph/links?id=${id}&limit=${limit}`;
+        const headers: { [key: string]: string } = {};
+        if (this.apiKey) headers['x-api-key'] = this.apiKey;
+        if (this.userId) headers['x-hyperspace-user-id'] = this.userId;
+        const res = await fetch(url, { headers });
+        if (!res.ok) {
+            throw new Error(`Failed to get edges: ${res.status} ${await res.text()}`);
+        }
+        const body = (await res.json()) as {
+            edges: { source_id: number; target_id: number; relation: string; weight: number }[];
+        };
+        return body.edges.map((e) => ({
+            sourceId: e.source_id,
+            targetId: e.target_id,
+            relation: e.relation,
+            weight: e.weight,
+        }));
+    }
+
     /**
      * Deletes an explicit directed edge with zero-lag invalidation.
      */
@@ -2031,7 +2154,7 @@ export class HyperspaceClient {
         });
     }
 
-    public async predictMomentum(trajectoryIds: number[], steps: number = 1.0, collection: string = '', curvature: number = 1.0): Promise<number[]> {
+    public async predictMomentum(trajectoryIds: number[], steps: number = 1.0, collection: string = '', curvature?: number): Promise<number[]> {
         if (trajectoryIds.length < 2) return [];
 
         const pts = await this.getPoints(trajectoryIds, collection);
@@ -2044,11 +2167,11 @@ export class HyperspaceClient {
         const past = vectors[vectors.length - 2];
         const current = vectors[vectors.length - 1];
 
-        const { koopmanExtrapolate } = require('./math');
-        return koopmanExtrapolate(past, current, steps, curvature);
+        const { fittingCurvature, koopmanExtrapolate } = require('./math');
+        return koopmanExtrapolate(past, current, steps, curvature ?? fittingCurvature(vectors));
     }
 
-    public async getTrustScore(trajectoryIds: number[], collection: string = '', curvature: number = 1.0): Promise<number> {
+    public async getTrustScore(trajectoryIds: number[], collection: string = '', curvature?: number): Promise<number> {
         const pts = await this.getPoints(trajectoryIds, collection);
         const idToVec = new Map<number, number[]>();
         pts.forEach(p => idToVec.set(p.id, p.vector));
@@ -2056,9 +2179,9 @@ export class HyperspaceClient {
         const vectors = trajectoryIds.map(id => idToVec.get(id)).filter(v => !!v) as number[][];
         if (vectors.length < 3) return 0.0;
 
-        const { lyapunovConvergence } = require('./math');
+        const { fittingCurvature, lyapunovConvergence } = require('./math');
         try {
-            return lyapunovConvergence(vectors, curvature);
+            return lyapunovConvergence(vectors, curvature ?? fittingCurvature(vectors));
         } catch (e) {
             return 1.0;
         }
@@ -2066,8 +2189,7 @@ export class HyperspaceClient {
 
 
     public async startRun(sessionId: string, taskDescription: string): Promise<boolean> {
-        const ip = this.host.split(':')[0];
-        const url = `http://${ip}:50050/api/admin/runs/start`;
+        const url = `${this.resolveHttpBaseUrl()}/api/admin/runs/start`;
         const headers: { [key: string]: string } = { 'Content-Type': 'application/json' };
         if (this.apiKey) headers['x-api-key'] = this.apiKey;
         if (this.userId) headers['x-hyperspace-user-id'] = this.userId;
@@ -2087,8 +2209,7 @@ export class HyperspaceClient {
     }
 
     public async stepRun(sessionId: string, x: number, y: number, metadata?: any): Promise<boolean> {
-        const ip = this.host.split(':')[0];
-        const url = `http://${ip}:50050/api/admin/runs/step`;
+        const url = `${this.resolveHttpBaseUrl()}/api/admin/runs/step`;
         const headers: { [key: string]: string } = { 'Content-Type': 'application/json' };
         if (this.apiKey) headers['x-api-key'] = this.apiKey;
         if (this.userId) headers['x-hyperspace-user-id'] = this.userId;
@@ -2110,8 +2231,7 @@ export class HyperspaceClient {
     }
 
     public async endRun(sessionId: string, status: string, finalScore?: number, lyapunovStability?: number): Promise<boolean> {
-        const ip = this.host.split(':')[0];
-        const url = `http://${ip}:50050/api/admin/runs/end`;
+        const url = `${this.resolveHttpBaseUrl()}/api/admin/runs/end`;
         const headers: { [key: string]: string } = { 'Content-Type': 'application/json' };
         if (this.apiKey) headers['x-api-key'] = this.apiKey;
         if (this.userId) headers['x-hyperspace-user-id'] = this.userId;
@@ -2199,13 +2319,17 @@ export class HyperspaceClient {
         return this.verifyGeneration(llm_answer, context_ids, collection, max_distance_threshold, check_geodesic);
     }
 
+    /** HTTP API of this server: argument, HYPERSPACE_HTTP_URL, or the gRPC address with port − 1. */
     private resolveHttpBaseUrl(httpUrl?: string): string {
         if (httpUrl) return httpUrl.replace(/\/+$/, '');
         if (process.env.HYPERSPACE_HTTP_URL) {
             return process.env.HYPERSPACE_HTTP_URL.replace(/\/+$/, '');
         }
-        const hostPart = this.host.includes(':') ? this.host.split(':')[0] : this.host;
-        return `http://${hostPart}:50050`;
+        if (this.secure && this.host.endsWith(':443') && !/(^|\.)yar\.ink:/.test(this.host)) {
+            return `https://${this.host.slice(0, -4)}`;
+        }
+        const url = HyperspaceClient.collectionsHttpUrl(this.host).replace(/\/api\/collections$/, '');
+        return this.secure ? url.replace(/^http:/, 'https:') : url;
     }
 
     /**
